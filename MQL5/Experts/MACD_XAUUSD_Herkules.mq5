@@ -902,7 +902,6 @@ input bool                   Marcatori           = true;        // Marcatori: fr
 //+------------------------------------------------------------------+
 //| Costanti e variabili globali                                     |
 //+------------------------------------------------------------------+
-#define HRK_NOME          "MACD_XAUUSD_Herkules"
 #define HRK_TF            PERIOD_M30
 #define HRK_MAX_STORICO   5000   // barre M30 chiuse lette per ricostruire lo stato
 #define HRK_TOLL_OFFSET   90     // s: scarto massimo tra tick fresco e TimeGMT() arrotondato
@@ -949,6 +948,11 @@ bool                    g_protezioneTentata = false;
 
 string                  g_ultimoEvento = "nessuno";
 ulong                   g_ultimoPannello = 0;
+
+string NomeEA()
+  {
+   return "MACD_XAUUSD_Herkules";
+  }
 
 void HrkLog(string testo)
   {
@@ -1053,8 +1057,7 @@ void LogProfiloAvvio()
    Print("[AVVIO] fusi orari | profilo broker: " + DescrizioneProfilo() +
          " | Italia = Europe/Rome (CET UTC+1 / CEST UTC+2) | USA = America/New_York (EST UTC-5 / EDT UTC-4)");
    if(g_tester && ProfiloBroker == PROFILO_AUTO_LIVE)
-      Print("[AVVISO] Strategy Tester: TimeGMT() coincide con l'ora server simulata, quindi il profilo AUTO non puo' " +
-            "rilevare l'offset. Gli orari saranno 'conversione N/D'. Impostare ProfiloBroker = FISSO o STAGIONALE.");
+      Print("[AVVISO] Strategy Tester: TimeGMT() coincide con l'ora server simulata, quindi il profilo AUTO non puo' rilevare l'offset. Gli orari saranno 'conversione N/D'. Impostare ProfiloBroker = FISSO o STAGIONALE.");
   }
 
 // Rilevamento dell'offset del broker su un tick fresco confrontato con TimeGMT().
@@ -1278,7 +1281,14 @@ void LogBarra(const datetime barra, const double valore)
   {
    string nota = "";
    if(HrkSegno(valore) == 0)
-      nota = " | zero: conservato l'ultimo segno noto (" + ((g_stato.ultimoSegno > 0) ? "+" : ((g_stato.ultimoSegno < 0) ? "-" : "ignoto")) + ")";
+     {
+      string segno = "ignoto";
+      if(g_stato.ultimoSegno > 0)
+         segno = "+";
+      if(g_stato.ultimoSegno < 0)
+         segno = "-";
+      nota = " | zero: conservato l'ultimo segno noto (" + segno + ")";
+     }
    Print("[BARRA] barra " + HrkIdBarra(barra) + " | chiusura M30 | " +
          BloccoOrari((datetime)(barra + PeriodSeconds(HRK_TF)), -1) + " | MACD " + HrkFmtMacd(valore, g_decimaliMacd) + nota);
   }
@@ -1624,8 +1634,8 @@ string TestoSLTPAccettati(const ulong posizione, const int dir, const double pre
       long dSL = (dir > 0) ? HrkPunti(prezzo - slA, g_point) : HrkPunti(slA - prezzo, g_point);
       long dTP = (dir > 0) ? HrkPunti(tpA - prezzo, g_point) : HrkPunti(prezzo - tpA, g_point);
       testo = testo + " | distanza effettiva dal prezzo eseguito: SL " + IntegerToString(dSL) + " pt (" +
-              DoubleToString(dSL * g_point, g_digits) + "), TP " + IntegerToString(dTP) + " pt (" +
-              DoubleToString(dTP * g_point, g_digits) + ")";
+              DoubleToString((double)dSL * g_point, g_digits) + "), TP " + IntegerToString(dTP) + " pt (" +
+              DoubleToString((double)dTP * g_point, g_digits) + ")";
      }
    if(slA == 0.0 || tpA == 0.0)
      {
@@ -1774,7 +1784,7 @@ void AggiornaPannello(const MqlTick &tick)
       segno = "negativo";
    string orari = BloccoOrari(tick.time, -1);
    StringReplace(orari, " | ", "\n   ");
-   string s = HRK_NOME + " | " + _Symbol + " | calcolo M30 | magic " + IntegerToString((long)MagicNumber) +
+   string s = NomeEA() + " | " + _Symbol + " | calcolo M30 | magic " + IntegerToString((long)MagicNumber) +
               "\nUltimo segno MACD (barre chiuse): " + segno +
               (g_stato.barraUltimoNonZero > 0 ? " (barra " + HrkIdBarra(g_stato.barraUltimoNonZero) + ")" : "") +
               "\nPosizioni strategia: " + IntegerToString(posStrategia) + " | conto " + (g_hedging ? "hedging" : "netting") +
@@ -1843,7 +1853,8 @@ int OnInit()
      {
       int passati = 0, falliti = 0;
       bool ok = HrkAutotest(passati, falliti);
-      Print("[AUTOTEST] " + (ok ? "superato" : "NON superato") + ": " + IntegerToString(passati) + " verifiche riuscite, " +
+      string esito = ok ? "superato" : "NON superato";
+      Print("[AUTOTEST] " + esito + ": " + IntegerToString(passati) + " verifiche riuscite, " +
             IntegerToString(falliti) + " fallite");
       if(!ok)
          return INIT_FAILED;
@@ -1900,7 +1911,7 @@ int OnInit()
    string unita = (UnitaDistanza == PUNTI_MT5) ? "PUNTI_MT5" : "PREZZO";
    double dSL = (UnitaDistanza == PUNTI_MT5) ? StopLoss * g_point : StopLoss;
    double dTP = (UnitaDistanza == PUNTI_MT5) ? TakeProfit * g_point : TakeProfit;
-   Print("[AVVIO] " + HRK_NOME + " | simbolo " + _Symbol + " | calcolo PERIOD_M30 (grafico " + EnumToString((ENUM_TIMEFRAMES)_Period) +
+   Print("[AVVIO] " + NomeEA() + " | simbolo " + _Symbol + " | calcolo PERIOD_M30 (grafico " + EnumToString((ENUM_TIMEFRAMES)_Period) +
          ") | MACD " + IntegerToString(MacdVeloce) + "/" + IntegerToString(MacdLento) + "/" + IntegerToString(MacdSegnale) + " " +
          EnumToString(MacdPrezzo) + ", segnale = linea principale (buffer 0) attraverso lo zero | volume fisso " +
          DoubleToString(VolumeLotti, 2) + " | magic " + IntegerToString((long)MagicNumber) + " | TP " + DoubleToString(TakeProfit, 2) +
@@ -1954,7 +1965,7 @@ void OnDeinit(const int reason)
       g_hMacd = INVALID_HANDLE;
      }
    Comment("");
-   Print("[ARRESTO] " + HRK_NOME + " fermato (motivo " + IntegerToString(reason) + ")");
+   Print("[ARRESTO] " + NomeEA() + " fermato (motivo " + IntegerToString(reason) + ")");
   }
 
 void OnTick()

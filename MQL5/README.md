@@ -428,6 +428,15 @@ conversione ora locale → UTC con ore ripetute e saltate; i profili STAGIONALE 
 orari del § 7.5 ricalcolati con `mktime` di IANA. Controlla inoltre che gli input dei fusi
 compaiano solo nella sezione `HRK_FUSI` e che il sorgente sia ASCII.
 
+Lo stesso script lancia anche `MQL5/tests/compile_check.py` (serve `python3`): traduce
+l'**intero** `.mq5` in C++ con sostituzioni solo sintattiche e lo compila con
+`MQL5/tests/mql5_api_stub.h`, che dichiara le funzioni, le costanti, le strutture e la classe
+`CTrade` usate dall'EA con le firme della documentazione MQL5 e di `Trade.mqh`. Fallisce con
+qualunque errore o avviso: nomi inesistenti, numero o tipo di argomenti sbagliati, una
+proprietà `double` letta con `SymbolInfoInteger`, numeri sommati a stringhe (anche a un letterale), due letterali sommati, funzioni con un
+percorso senza `return`, conversioni che perdono dati. È un controllo in più, **non**
+sostituisce la compilazione con F7 in MetaEditor (§ 1).
+
 ---
 
 ## 8. Note e limiti
