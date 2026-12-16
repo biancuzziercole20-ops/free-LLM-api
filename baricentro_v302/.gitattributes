@@ -1,0 +1,2 @@
+# I sorgenti MQL5 restano byte per byte come consegnati (CRLF, BOM): nessuna normalizzazione
+*.mq5 -text

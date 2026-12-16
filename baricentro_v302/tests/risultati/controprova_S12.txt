@@ -1,0 +1,12 @@
+S12 | S12.01 | attribuzione ambigua rilevata allo scatto | true | true | OK
+S12 | S12.02 | posizione ambigua non chiusa dall'EA (un'ora di osservazione) | 0 | 0 | OK
+S12 | S12.03 | pannello: liquidazione sospesa per attribuzione ambigua | true | true | OK
+S12 | S12.04 | dopo un'ora: posizione ancora aperta e ancora segnalata | true | true | OK
+S12 | S12.05 | chiusa a mano: segnalazione ambigua decaduta (senza riavvio) | false | true | FALLITO
+S12 | S12.06 | martedi': etichetta | PAUSA GIORNATA DI MERCATO | LIQUIDAZIONE PENDENTE | FALLITO
+S12 | S12.07 | nuova posizione ambigua in D1: segnalata | true | true | OK
+S12 | S12.08 | nuova posizione ambigua non chiusa dall'EA | 0 | 0 | OK
+S12 | S12.09 | mercoledi' 00:10 con posizione ambigua aperta: nessuna ripresa | true | true | OK
+S12 | S12.10 | pannello mercoledi': motivo (attribuzione ambigua) | true | true | OK
+S12 | S12.11 | chiusa a mano: ripresa | true | false | FALLITO
+S12 | S12.12 | nessuna apertura prima della ripresa | 0 | 0 | OK

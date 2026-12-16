@@ -1,0 +1,158 @@
+// L'UNICA funzione decisionale: pannello, log e invio usano questo risultato.
+void BV3_Decide(const BV3_AccountProfile &p, const BV3_DecisionInput &in, BV3_Decision &o)
+  {
+   o.verdict = BV3_V_ATTESA_SEGNALE; o.cause = ""; o.reevaluate = ""; o.budget = 0; o.monetaryChecked = false;
+   o.totalRisk = 0; o.projected = 0;
+   o.profile = BV3_ProfileAtSend(in.variant, in.romeNow);
+   o.thrInternal = BV3_InternalThreshold(in.dayStartBalance, in.internalPct, in.netFlows);
+   o.thrDaily = BV3_FtmoDailyThreshold(p, in.ftmoMidnightBalance, in.ftmoFirstDay);
+   o.thrTotal = BV3_FtmoTotalThreshold(p);
+   o.thrMax = MathMax(o.thrInternal, MathMax(o.thrDaily, o.thrTotal));
+   o.mInternal = in.equity - o.thrInternal; o.mDaily = in.equity - o.thrDaily; o.mTotal = in.equity - o.thrTotal;
+
+   //--- 1) blocchi certi e persistenti (mostrati anche senza segnale)
+   if(p.login == 0 || (p.login != in.accountLogin && !(in.isTester && p.simulated)))
+     { BV3_SetVerdict(o, BV3_V_BLOCCATO, "profilo conto non vincolato a questo login", "riconciliazione del profilo"); }
+   else if(p.simulated && !in.isTester)
+     { BV3_SetVerdict(o, BV3_V_BLOCCATO, "profilo simulato fuori dallo Strategy Tester", "profilo reale esplicito"); }
+   else if(in.accountCurrency != p.currency)
+     { BV3_SetVerdict(o, BV3_V_BLOCCATO, "valuta conto diversa dal profilo", "riconciliazione del profilo"); }
+   else if(in.ftmoBlocked)
+     { BV3_SetVerdict(o, BV3_V_BLOCCATO, "BLOCCO CONTO: " + in.ftmoBlockedWhy, "nuova fase / nuovo conto"); }
+   else if(in.internalTripped || in.pauseActive)
+     {
+      string w = (in.pauseActive && in.pauseCause != "") ? in.pauseCause : "STOP INTERNO " + DoubleToString(in.internalPct, 1) + "% (budget operativo di oggi: 0)";
+      if(in.liquidationPending) w += " — liquidazione in corso";
+      BV3_SetVerdict(o, BV3_V_BLOCCATO, w, in.pauseReeval != "" ? in.pauseReeval : "fine della giornata di mercato saltata e controlli di ripresa");
+     }
+   else if(in.liquidationPending)
+     { BV3_SetVerdict(o, BV3_V_BLOCCATO, "LIQUIDAZIONE PENDENTE", "liquidazione completata"); }
+   if(o.verdict == BV3_V_BLOCCATO) { o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+
+   //--- 2) variante no_lond in finestra esclusa
+   string sw;
+   if(!in.ignoreSession && !BV3_SessionAllowsSend(in.variant, in.romeNow, sw))
+     { BV3_SetVerdict(o, BV3_V_BLOCCATO, sw, "chiusura M15 delle 15:30 Roma o successiva"); o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+
+   //--- 3) limiti già raggiunti con dati certi (blocco mostrato anche senza segnale)
+   if(in.accountDataOk && in.equity <= o.thrTotal + BV3_EPS)
+     { BV3_SetVerdict(o, BV3_V_BLOCCATO, "MAX LOSS FTMO raggiunto", "nuova fase"); o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+   if(in.accountDataOk && (in.ftmoFirstDay || in.ftmoMidnightBalance > 0) && in.equity <= o.thrDaily + BV3_EPS)
+     { BV3_SetVerdict(o, BV3_V_BLOCCATO, "MAX DAILY LOSS FTMO raggiunto", "nuovo giorno"); o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+   if(in.accountDataOk && in.dayStartBalance > 0 && BV3_InternalHit(in.equity, o.thrInternal))
+     { BV3_SetVerdict(o, BV3_V_BLOCCATO, "STOP INTERNO " + DoubleToString(in.internalPct, 1) + "% (budget operativo di oggi: 0)",
+                      "resto di oggi + una giornata di mercato saltata"); o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+   if(in.phaseCompletedFlat)
+     { BV3_SetVerdict(o, BV3_V_BLOCCATO, "fase completata: nessun ingresso nella fase chiusa", "nuova fase"); o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+
+   //--- 4) dati insufficienti -> mai verde
+   string miss = "";
+   if(!in.accountDataOk) miss += "quotazioni/equity obsolete; ";
+   if(in.dayStartBalance <= 0) miss += "balance di inizio giorno; ";
+   if(!in.ftmoFirstDay && in.ftmoMidnightBalance <= 0) miss += "balance FTMO 00:00 CE(S)T; ";
+   if(in.equityPathUnknown) miss += "percorso equity di oggi non ricostruibile (verifica richiesta); ";
+   if(in.flowsUnreconciled) miss += "rettifiche broker non riconciliate; ";
+   if(in.exposureWithoutSL) miss += "esposizione senza SL; ";
+   if(in.costUnknown) miss += "costo determinante sconosciuto; ";
+   if(in.persistFailed) miss += "stato di rischio non salvato (" + in.persistWhy + "); ";
+   if(miss != "")
+     { BV3_SetVerdict(o, BV3_V_NON_VERIFICABILE, miss, "riconciliazione dei dati mancanti"); o.finalLine = "NON VERIFICABILE [" + miss + "]"; return; }
+
+   o.budget = (in.equity - o.thrMax) - in.reserve - in.openAddLoss - in.pendingLoss;
+   if(o.budget < 0) o.budget = 0;
+
+   //--- 5) segnale
+   if(in.side == BV3_NONE)
+     {
+      // blocco certo per il resto della sessione: mostrato anche senza segnale
+      if(o.profile == BV3_PROFILE_LONDON && !in.quotaCanSend)
+        { BV3_SetVerdict(o, BV3_V_BLOCCATO, in.quotaWhy, "15:30 Roma o nuovo giorno"); o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+      BV3_SetVerdict(o, BV3_V_ATTESA_SEGNALE, "", "nuovo setup Baricentro + Alligator"); o.finalLine = "ATTESA SEGNALE"; return;
+     }
+
+   //--- 6) gate Londra (solo variante principale, profilo all'invio)
+   if(o.profile == BV3_PROFILE_LONDON)
+     {
+      if(!in.quotaCanSend)
+        { BV3_SetVerdict(o, BV3_V_BLOCCATO, in.quotaWhy, "15:30 Roma o nuovo giorno"); o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+      if(in.erEnabled)
+        {
+         if(!in.erReady) { BV3_SetVerdict(o, BV3_V_BLOCCATO, "ER non inizializzato", "barre chiuse sufficienti"); o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+         if(in.erLateral) { BV3_SetVerdict(o, BV3_V_BLOCCATO, "HOLD: regime ER laterale", "due chiusure con ER >= 0.40 e nuovo setup"); o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+         if(!in.erConfirmAfterUnlock) { BV3_SetVerdict(o, BV3_V_BLOCCATO, "conferma Alligator precedente allo sblocco ER", "nuovo setup dopo lo sblocco"); o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+        }
+      if(in.wtRequired && !in.wt.pass)
+        { BV3_SetVerdict(o, BV3_V_BLOCCATO, in.wt.why, "nuovo setup Baricentro + Alligator"); o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+     }
+   if(!in.baseGateOk)
+     { BV3_SetVerdict(o, BV3_V_BLOCCATO, in.baseGateWhy, "nuovo setup"); o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+
+   //--- 7) controllo monetario prudenziale fino agli SL
+   o.monetaryChecked = true;
+   o.totalRisk = in.openAddLoss + in.pendingLoss + in.newLegLoss + in.closeLegCost + in.slippageMargin;
+   o.projected = in.equity - o.totalRisk;
+   if(!(o.projected > o.thrMax + in.reserve))
+     {
+      string lim = (o.thrMax == o.thrTotal) ? "MAX LOSS FTMO" : ((o.thrMax == o.thrDaily) ? "MAX DAILY LOSS FTMO" : "STOP INTERNO 4%");
+      BV3_SetVerdict(o, BV3_V_BLOCCATO, "rischio insufficiente: proiezione " + BV3_FmtMoney(o.projected) +
+                     " <= soglia " + lim + " " + BV3_FmtMoney(o.thrMax) + " + riserva " + BV3_FmtMoney(in.reserve),
+                     "recupero del budget prima dell'invio / nuovo setup");
+      o.finalLine = "BLOCCATO [" + o.cause + "]"; return;
+     }
+   if(in.nearRollover)
+     {
+      string rw;
+      if(!BV3_RolloverSafe(in.balance, in.equity, o.totalRisk, in.reserve, p.initialCapital * p.dailyLossPct / 100.0, in.internalPct, rw))
+        { BV3_SetVerdict(o, BV3_V_BLOCCATO, rw, "dopo la mezzanotte CE(S)T"); o.finalLine = "BLOCCATO [" + o.cause + "]"; return; }
+     }
+   BV3_SetVerdict(o, BV3_V_PUO_APRIRE, "", "");
+   o.finalLine = "PUÒ APRIRE [" + BV3_SideName(in.side) + ", " + DoubleToString(in.lot, 2) + "]";
+  }
+
+bool BV3_DecisionAllowsSend(const BV3_Decision &o) { return o.verdict == BV3_V_PUO_APRIRE; }
+
+// Controlli di rischio per la ripresa dopo la pausa: la stessa BV3_Decide (blocchi certi, limiti
+// FTMO e interno, dati insufficienti) senza la pausa stessa, senza segnale e senza la finestra
+// no_lond (la ripresa riabilita solo la ricerca di un segnale; l'invio resta soggetto a tutto).
+bool BV3_ResumeRiskGate(const BV3_AccountProfile &p, const BV3_DecisionInput &in, string &why)
+  {
+   BV3_DecisionInput c;
+   c = in;
+   c.pauseActive = false; c.pauseCause = ""; c.pauseReeval = "";
+   c.ignoreSession = true;
+   c.side = BV3_NONE;
+   c.quotaCanSend = true; c.quotaWhy = "";
+   c.phaseCompletedFlat = false;
+   BV3_Decision o;
+   BV3_Decide(p, c, o);
+   why = (o.verdict == BV3_V_ATTESA_SEGNALE) ? "" : o.finalLine;
+   return (o.verdict == BV3_V_ATTESA_SEGNALE);
+  }
+
+// Righe del pannello "Summary" (stessa decisione dell'invio)
+string BV3_SummaryText(string variantName, const BV3_AccountProfile &p, const BV3_DecisionInput &in,
+                       const BV3_Decision &o, string sessionLine, string stateLines)
+  {
+   string s = "Baricentro Momentum XAUUSD v";
+   s += BV3_VERSION;
+   s += " " + variantName + "\n";
+   s += "Roma " + BV3_FmtTime(in.romeNow) + " | profilo " + BV3_ProfileName(o.profile) + " | fonte: MT5 (nessun servizio esterno)\n";
+   s += "Conto " + p.plan + " " + p.phase + " " + DoubleToString(p.initialCapital, 0) + " " + p.currency + (p.simulated ? " (SIMULATO)" : "") + "\n";
+   if(in.tradingDays < 0) s += "Giorni di trading: n/d (inizio fase non impostato) IN CORSO\n";
+   else s += "Giorni di trading: " + IntegerToString(in.tradingDays) + "/" + IntegerToString(p.minDays) +
+             (in.tradingDays >= p.minDays ? " RAGGIUNTO" : " IN CORSO") + "\n";
+   double target = p.initialCapital * p.targetPct / 100.0;
+   s += "Profit Target: +" + BV3_FmtMoney(target) + " | risultato " + BV3_FmtMoney(in.realizedResult) +
+        (in.realizedResult >= target ? " RAGGIUNTO" : " IN CORSO") + "\n";
+   s += "Max Daily Loss FTMO: soglia " + BV3_FmtMoney(o.thrDaily) + " | margine " + BV3_FmtMoney(o.mDaily) + (o.mDaily > 0 ? " OK" : " VIOLATO") + "\n";
+   s += "Max Loss FTMO: soglia " + BV3_FmtMoney(o.thrTotal) + " | margine " + BV3_FmtMoney(o.mTotal) + (o.mTotal > 0 ? " OK" : " VIOLATO") + "\n";
+   s += "Stop interno " + DoubleToString(in.internalPct, 1) + "% di oggi: soglia " + BV3_FmtMoney(o.thrInternal) + " | margine " + BV3_FmtMoney(o.mInternal) +
+        (in.internalTripped ? " SCATTATO OGGI (budget 0)" : (in.pauseActive ? " | PAUSA ATTIVA" : (o.mInternal > 0 ? " OK" : " RAGGIUNTO"))) + "\n";
+   s += "Rischio prossimo ingresso: " + (o.monetaryChecked ? BV3_FmtMoney(o.totalRisk) + " -> equity proiettata " + BV3_FmtMoney(o.projected) : "n/d") +
+        " | budget " + BV3_FmtMoney(o.budget) + "\n";
+   s += "Sessione: " + sessionLine + "\n";
+   if(stateLines != "") s += stateLines;
+   s += o.finalLine + (o.reevaluate != "" ? "  (rivaluta: " + o.reevaluate + ")" : "") + "\n";
+   s += "Nota: gap, slippage e operazioni esterne possono superare qualsiasi stima: nessun limite monetario è garantito.";
+   return s;
+  }

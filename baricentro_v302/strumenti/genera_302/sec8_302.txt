@@ -1,0 +1,344 @@
+//====================================================================
+// 8. STATO DI RISCHIO PERSISTENTE PER CONTO (3.02)
+//    Stop interno: resto del giorno di Roma dello scatto (D0) + una giornata
+//    di mercato XAUUSD saltata (D1), poi ripresa locale da D2 dopo i controlli.
+//    Nessuna dipendenza da servizi esterni: Account MetriX non è più usato.
+//====================================================================
+#define BV3_RISK_FORMAT "3.02"
+
+struct BV3_RiskState
+  {
+   long     login;
+   string   server;              // server del conto (sanificato): isolamento tra server
+   int      day;                 // giorno di Roma del riferimento corrente
+   double   dayStartBalance;     // balance alle 00:00 Roma (fonte: modulo giornaliero)
+   double   netFlows;            // flussi esterni netti neutralizzati (fonte: modulo giornaliero)
+   long     tripId;              // ultimo scatto del conto (0 = nessuno), mai riusato
+   datetime tripUtc;             // ora UTC dello scatto
+   int      tripDay;             // D0: data civile di Roma dello scatto (AAAAMMGG)
+   double   tripStartBalance;    // saldo di inizio giorno usato per la soglia
+   double   tripFlows;           // flussi esterni netti del giorno dello scatto
+   double   tripThreshold;       // soglia al centesimo
+   double   tripEquity;          // equity osservata allo scatto
+   string   tripSource;          // origine della registrazione (leggibile)
+   int      resumeD0;            // ripresa locale avvenuta per lo scatto di questa data (informativa)
+   int      resumeDay;           // data di Roma della ripresa
+   datetime resumeUtc;
+   bool     ftmoBlocked;         // blocco permanente del conto (violazione accertata): non decade per calendario
+   string   ftmoBlockedWhy;
+   long     legacyTripId;        // ultimo scatto 3.01 esaminato in migrazione (0 = nessuno)
+   double   worstEquityDay;      // peggior equity osservata oggi (solo osservata)
+   bool     pathUnknown;         // percorso di equity del giorno non ricostruibile
+   datetime heartbeatUtc;
+  };
+
+void BV3_RiskInit(BV3_RiskState &r, long login, string server)
+  {
+   r.login = login; r.server = server; r.day = 0; r.dayStartBalance = 0; r.netFlows = 0;
+   r.tripId = 0; r.tripUtc = 0; r.tripDay = 0; r.tripStartBalance = 0; r.tripFlows = 0; r.tripThreshold = 0; r.tripEquity = 0;
+   r.tripSource = ""; r.resumeD0 = 0; r.resumeDay = 0; r.resumeUtc = 0;
+   r.ftmoBlocked = false; r.ftmoBlockedWhy = ""; r.legacyTripId = 0;
+   r.worstEquityDay = 0; r.pathUnknown = false; r.heartbeatUtc = 0;
+  }
+
+// Soglia = saldo di inizio giorno x (1 - pct/100) + flussi esterni netti, AL CENTESIMO.
+// È l'unico criterio: BmxDdThreshold (modulo giornaliero) richiama questa funzione.
+double BV3_InternalThreshold(double dayStartBalance, double pct, double netFlows)
+  {
+   return NormalizeDouble(NormalizeDouble(dayStartBalance * (1.0 - pct / 100.0), 2) + netFlows, 2);
+  }
+// Scatto se l'equity al centesimo è <= soglia al centesimo (10000 -> 9600.01 non scatta, 9600.00 scatta).
+// È l'unico criterio: BmxDdBreached e BV3_Decide richiamano questa funzione.
+bool BV3_InternalHit(double equity, double threshold)
+  {
+   return NormalizeDouble(equity, 2) <= NormalizeDouble(threshold, 2);
+  }
+
+bool BV3_HasTrip(const BV3_RiskState &r) { return (r.tripId > 0 && r.tripDay > 0); }
+// La ripresa registrata vale solo per lo scatto corrente (stessa data D0)
+bool BV3_ResumeValid(const BV3_RiskState &r) { return (BV3_HasTrip(r) && r.resumeD0 == r.tripDay); }
+
+// Identificativo per uno scatto alla data di Roma romeDay, dato il latch atomico del conto
+// (GlobalVariable: ultimo id registrato e sua data). Stessa data = stesso evento (sameEvent):
+// tick, timer e altre istanze non creano una seconda pausa. Altrimenti id nuovo > latch.
+long BV3_TripIdFor(long latch, int latchDay, datetime nowUtc, int romeDay, bool &sameEvent)
+  {
+   sameEvent = (latch > 0 && latchDay == romeDay);
+   if(sameEvent) return latch;
+   long id = (long)nowUtc;
+   if(id <= latch) id = latch + 1;
+   return id;
+  }
+
+// Registra lo scatto. Un solo evento per data di Roma: se lo stato contiene già uno scatto
+// della stessa data (o di una data successiva) non crea nulla e ritorna false.
+bool BV3_RegisterTrip(BV3_RiskState &r, long id, datetime nowUtc, int romeDay, double startBalance, double flows,
+                      double threshold, double equity, string source)
+  {
+   if(id <= 0 || romeDay <= 0) return false;
+   if(BV3_HasTrip(r) && r.tripDay >= romeDay) return false;
+   r.tripId = id; r.tripUtc = nowUtc; r.tripDay = romeDay;
+   r.tripStartBalance = startBalance; r.tripFlows = flows; r.tripThreshold = threshold; r.tripEquity = equity;
+   r.tripSource = source;
+   return true;
+  }
+// Dettagli dello scatto mancanti (es. scatto noto solo dal latch GlobalVariable)
+bool BV3_TripDetailsMissing(const BV3_RiskState &r) { return (r.tripStartBalance <= 0.0 && r.tripThreshold <= 0.0 && r.tripEquity <= 0.0); }
+void BV3_CopyTripDetails(BV3_RiskState &m, const BV3_RiskState &d)
+  {
+   m.tripStartBalance = d.tripStartBalance; m.tripFlows = d.tripFlows; m.tripThreshold = d.tripThreshold;
+   m.tripEquity = d.tripEquity; m.tripSource = d.tripSource;
+  }
+
+// Unisce lo stato letto (file comune o altra istanza) con quello in memoria, senza perdere blocchi:
+//  - scatto: la data di Roma più recente prevale sempre (anche su una vecchia ripresa);
+//    stessa data = stesso evento: id canonico = il minore, dettagli completati se mancanti;
+//  - ripresa registrata: adottata solo se riferita allo scatto corrente;
+//  - blocco permanente: si somma (OR), non si cancella mai;
+//  - heartbeat e scatto 3.01 esaminato: il valore più recente.
+void BV3_RiskMerge(BV3_RiskState &m, const BV3_RiskState &d)
+  {
+   if(d.login != m.login) return;
+   if(d.server != "" && m.server != "" && d.server != m.server) return;
+   if(BV3_HasTrip(d))
+     {
+      if(!BV3_HasTrip(m) || d.tripDay > m.tripDay)
+        {
+         m.tripId = d.tripId; m.tripUtc = d.tripUtc; m.tripDay = d.tripDay;
+         BV3_CopyTripDetails(m, d);
+        }
+      else if(d.tripDay == m.tripDay)
+        {
+         bool mMissing = BV3_TripDetailsMissing(m);
+         if(d.tripId < m.tripId) { m.tripId = d.tripId; m.tripUtc = d.tripUtc; }
+         if(mMissing && !BV3_TripDetailsMissing(d)) BV3_CopyTripDetails(m, d);
+        }
+     }
+   if(d.resumeD0 > 0 && d.resumeD0 == m.tripDay && m.resumeD0 != m.tripDay)
+     { m.resumeD0 = d.resumeD0; m.resumeDay = d.resumeDay; m.resumeUtc = d.resumeUtc; }
+   if(d.ftmoBlocked && !m.ftmoBlocked) { m.ftmoBlocked = true; m.ftmoBlockedWhy = d.ftmoBlockedWhy; }
+   if(d.legacyTripId > m.legacyTripId) m.legacyTripId = d.legacyTripId;
+   if(d.heartbeatUtc > m.heartbeatUtc) m.heartbeatUtc = d.heartbeatUtc;
+  }
+// Latch GlobalVariable del conto (id dell'ultimo scatto, data derivata dall'id): uno scatto più
+// recente prevale; a parità di data l'id minore è quello canonico. I dettagli restano nel file.
+void BV3_RiskAdoptLatch(BV3_RiskState &r, long gvTrip, int gvTripDay)
+  {
+   if(gvTrip <= 0 || gvTripDay <= 0) return;
+   if(!BV3_HasTrip(r) || gvTripDay > r.tripDay)
+     {
+      r.tripId = gvTrip; r.tripUtc = (datetime)gvTrip; r.tripDay = gvTripDay;
+      r.tripStartBalance = 0; r.tripFlows = 0; r.tripThreshold = 0; r.tripEquity = 0;
+      r.tripSource = "latch del conto (dettagli non ancora letti dal file comune)";
+     }
+   else if(gvTripDay == r.tripDay && gvTrip < r.tripId) { r.tripId = gvTrip; r.tripUtc = (datetime)gvTrip; }
+  }
+// Mezzanotte di Roma: nuovo riferimento contabile. Lo scatto e la pausa NON si toccano:
+// la pausa si chiude solo con il calendario (D1 conclusa) e la ripresa locale.
+void BV3_RiskRollover(BV3_RiskState &r, int newDay, double newStartBalance, double newNetFlows)
+  {
+   if(newDay == r.day) return;
+   r.day = newDay; r.dayStartBalance = newStartBalance; r.netFlows = newNetFlows;
+   r.worstEquityDay = 0;
+   r.pathUnknown = false;
+  }
+
+string BV3_KvClean(string v)
+  {
+   StringReplace(v, "\r", " ");
+   StringReplace(v, "\n", " ");
+   return v;
+  }
+string BV3_KvPut(string k, string v) { return k + "=" + BV3_KvClean(v) + "\n"; }
+bool BV3_KvGet(const string &blob, string key, string &val)
+  {
+   string b = "\n" + blob;
+   string needle = "\n" + key + "=";
+   int p = StringFind(b, needle);
+   if(p < 0) return false;
+   int s = p + StringLen(needle);
+   int e = StringFind(b, "\n", s);
+   val = (e < 0) ? StringSubstr(b, s) : StringSubstr(b, s, e - s);
+   StringReplace(val, "\r", "");
+   return true;
+  }
+double BV3_KvD(const string &b, string k, double d) { string v; return BV3_KvGet(b, k, v) ? StringToDouble(v) : d; }
+long   BV3_KvL(const string &b, string k, long d)   { string v; return BV3_KvGet(b, k, v) ? (long)StringToInteger(v) : d; }
+string BV3_KvS(const string &b, string k)            { string v; return BV3_KvGet(b, k, v) ? v : ""; }
+
+// Controllo d'integrità (FNV-1a 32 bit) sul testo che precede la riga "crc="
+uint BV3_Fnv1a(const string &s)
+  {
+   uint h = (uint)2166136261;
+   int n = StringLen(s);
+   for(int i = 0; i < n; i++) { h ^= (uint)StringGetCharacter(s, i); h *= (uint)16777619; }
+   return h;
+  }
+string BV3_CrcText(const string &body) { return StringFormat("%08X", BV3_Fnv1a(body)); }
+string BV3_SealKv(const string &body) { return body + BV3_KvPut("crc", BV3_CrcText(body)); }
+// true se il blob termina con una riga crc valida per il testo che la precede
+bool BV3_CheckSeal(const string &b)
+  {
+   string t = b;
+   StringReplace(t, "\r", "");
+   int p = StringFind(t, "\ncrc=");
+   if(p < 0) return false;
+   string body = StringSubstr(t, 0, p + 1);
+   string crc = StringSubstr(t, p + 5);
+   StringReplace(crc, "\n", "");
+   return (crc == BV3_CrcText(body));
+  }
+
+string BV3_RiskSerialize(const BV3_RiskState &r)
+  {
+   string s = "";
+   s += BV3_KvPut("v", BV3_RISK_FORMAT);
+   s += BV3_KvPut("login", IntegerToString(r.login));
+   s += BV3_KvPut("server", r.server);
+   s += BV3_KvPut("day", IntegerToString(r.day));
+   s += BV3_KvPut("dayStartBalance", DoubleToString(r.dayStartBalance, 8));
+   s += BV3_KvPut("netFlows", DoubleToString(r.netFlows, 8));
+   s += BV3_KvPut("tripId", IntegerToString(r.tripId));
+   s += BV3_KvPut("tripUtc", IntegerToString((long)r.tripUtc));
+   s += BV3_KvPut("tripDay", IntegerToString(r.tripDay));
+   s += BV3_KvPut("tripStartBalance", DoubleToString(r.tripStartBalance, 2));
+   s += BV3_KvPut("tripFlows", DoubleToString(r.tripFlows, 2));
+   s += BV3_KvPut("tripThreshold", DoubleToString(r.tripThreshold, 2));
+   s += BV3_KvPut("tripEquity", DoubleToString(r.tripEquity, 2));
+   s += BV3_KvPut("tripSource", r.tripSource);
+   s += BV3_KvPut("resumeD0", IntegerToString(r.resumeD0));
+   s += BV3_KvPut("resumeDay", IntegerToString(r.resumeDay));
+   s += BV3_KvPut("resumeUtc", IntegerToString((long)r.resumeUtc));
+   s += BV3_KvPut("ftmoBlocked", r.ftmoBlocked ? "1" : "0");
+   s += BV3_KvPut("ftmoBlockedWhy", r.ftmoBlockedWhy);
+   s += BV3_KvPut("legacyTripId", IntegerToString(r.legacyTripId));
+   s += BV3_KvPut("worstEquityDay", DoubleToString(r.worstEquityDay, 8));
+   s += BV3_KvPut("pathUnknown", r.pathUnknown ? "1" : "0");
+   s += BV3_KvPut("heartbeatUtc", IntegerToString((long)r.heartbeatUtc));
+   return BV3_SealKv(s);
+  }
+#define BV3_RD_OK       0   // stato valido
+#define BV3_RD_EMPTY    1   // file assente o vuoto (primo avvio)
+#define BV3_RD_CORRUPT  2   // controllo d'integrità o formato non validi
+#define BV3_RD_FOREIGN  3   // stato di un altro conto o server
+int BV3_RiskDeserialize(const string &b, long login, string server, BV3_RiskState &r)
+  {
+   BV3_RiskInit(r, login, server);
+   if(StringLen(b) == 0) return BV3_RD_EMPTY;
+   if(!BV3_CheckSeal(b) || BV3_KvS(b, "v") != BV3_RISK_FORMAT) return BV3_RD_CORRUPT;
+   if(BV3_KvL(b, "login", -1) != login || BV3_KvS(b, "server") != server) return BV3_RD_FOREIGN;
+   BV3_RiskState t;
+   BV3_RiskInit(t, login, server);
+   t.day = (int)BV3_KvL(b, "day", 0);
+   t.dayStartBalance = BV3_KvD(b, "dayStartBalance", 0);
+   t.netFlows = BV3_KvD(b, "netFlows", 0);
+   t.tripId = BV3_KvL(b, "tripId", 0);
+   t.tripUtc = (datetime)BV3_KvL(b, "tripUtc", 0);
+   t.tripDay = (int)BV3_KvL(b, "tripDay", 0);
+   t.tripStartBalance = BV3_KvD(b, "tripStartBalance", 0);
+   t.tripFlows = BV3_KvD(b, "tripFlows", 0);
+   t.tripThreshold = BV3_KvD(b, "tripThreshold", 0);
+   t.tripEquity = BV3_KvD(b, "tripEquity", 0);
+   t.tripSource = BV3_KvS(b, "tripSource");
+   t.resumeD0 = (int)BV3_KvL(b, "resumeD0", 0);
+   t.resumeDay = (int)BV3_KvL(b, "resumeDay", 0);
+   t.resumeUtc = (datetime)BV3_KvL(b, "resumeUtc", 0);
+   t.ftmoBlocked = BV3_KvL(b, "ftmoBlocked", 0) != 0;
+   t.ftmoBlockedWhy = BV3_KvS(b, "ftmoBlockedWhy");
+   t.legacyTripId = BV3_KvL(b, "legacyTripId", 0);
+   t.worstEquityDay = BV3_KvD(b, "worstEquityDay", 0);
+   t.pathUnknown = BV3_KvL(b, "pathUnknown", 0) != 0;
+   t.heartbeatUtc = (datetime)BV3_KvL(b, "heartbeatUtc", 0);
+   if(t.tripId < 0 || (t.tripId > 0 && t.tripDay < 19900101)) return BV3_RD_CORRUPT;
+   r = t;
+   return BV3_RD_OK;
+  }
+
+//--- migrazione dalla 3.01 (sola lettura: file e latch 3.01 non vengono mai scritti né cancellati)
+#define BV3_LEG_NONE          0   // nessuno scatto 3.01
+#define BV3_LEG_RESOLVED      1   // ultimo scatto 3.01 confermato (risolto): nessuna pausa
+#define BV3_LEG_ACTIVE        2   // scatto 3.01 non confermato: pausa 3.02 con D0 = data dello scatto
+#define BV3_LEG_UNVERIFIABLE  3   // dati 3.01 illeggibili e nessun latch: migrazione non verificabile
+
+struct BV3_Legacy301
+  {
+   bool     fileExists;
+   bool     fileOk;               // file 3.01 leggibile, dello stesso conto
+   long     tripId;
+   datetime tripUtc;
+   int      tripDay;              // data scritta nel file (0 se solo dal latch)
+   long     confirmedTripId;
+   bool     ftmoBlocked;
+   string   ftmoBlockedWhy;
+   double   tripEquity;
+   double   tripThreshold;
+   double   dayStartBalance;
+   double   netFlows;
+  };
+// blob = contenuto del file BV3_risk_<scope 3.01>.txt; gvTrip/gvConf/gvFtmo = latch 3.01
+void BV3_LegacyParse(const string &blob, bool fileExists, long login, long gvTrip, long gvConf, bool gvFtmo, BV3_Legacy301 &o)
+  {
+   o.fileExists = fileExists; o.fileOk = false; o.tripId = 0; o.tripUtc = 0; o.tripDay = 0; o.confirmedTripId = 0;
+   o.ftmoBlocked = false; o.ftmoBlockedWhy = ""; o.tripEquity = 0; o.tripThreshold = 0; o.dayStartBalance = 0; o.netFlows = 0;
+   if(fileExists)
+     {
+      string v = BV3_KvS(blob, "v");
+      bool fmt = (StringFind(v, "3.0") == 0 && v != BV3_RISK_FORMAT);
+      if(fmt && BV3_KvL(blob, "login", -1) == login)
+        {
+         o.fileOk = true;
+         o.tripId = BV3_KvL(blob, "tripId", 0);
+         o.tripUtc = (datetime)BV3_KvL(blob, "tripUtc", 0);
+         o.tripDay = (int)BV3_KvL(blob, "tripDay", 0);
+         o.confirmedTripId = BV3_KvL(blob, "confirmedTripId", 0);
+         o.ftmoBlocked = BV3_KvL(blob, "ftmoBlocked", 0) != 0;
+         o.ftmoBlockedWhy = BV3_KvS(blob, "ftmoBlockedWhy");
+         o.tripEquity = BV3_KvD(blob, "tripEquity", 0);
+         o.tripThreshold = BV3_KvD(blob, "tripThreshold", 0);
+         o.dayStartBalance = BV3_KvD(blob, "dayStartBalance", 0);
+         o.netFlows = BV3_KvD(blob, "netFlows", 0);
+         if(o.tripId < 0) { o.fileOk = false; o.tripId = 0; }
+        }
+     }
+   // latch 3.01: aggiornato PRIMA del file, quindi può essere più recente
+   if(gvTrip > o.tripId)
+     {
+      o.tripId = gvTrip; o.tripUtc = (datetime)gvTrip; o.tripDay = 0;
+      o.tripEquity = 0; o.tripThreshold = 0;
+     }
+   if(gvConf > o.confirmedTripId) o.confirmedTripId = gvConf;
+   if(gvFtmo && !o.ftmoBlocked) { o.ftmoBlocked = true; o.ftmoBlockedWhy = "latch 3.01 di stato FTMO non operativo"; }
+  }
+// Verdetto di migrazione. d0 = data di Roma dello scatto da mettere in pausa (solo ACTIVE).
+// Le date del file e dell'id discordanti: si usa la più tarda (scelta prudente) e lo si segnala.
+int BV3_LegacyVerdict(const BV3_Legacy301 &l, bool anyLatch, int &d0, string &why)
+  {
+   d0 = 0; why = "";
+   if(l.tripId <= 0)
+     {
+      if(l.fileExists && !l.fileOk && !anyLatch)
+        { why = "file di rischio 3.01 illeggibile o di un altro conto e nessun latch 3.01"; return BV3_LEG_UNVERIFIABLE; }
+      why = l.fileExists ? "nessuno scatto 3.01 registrato" : "nessun dato 3.01";
+      return BV3_LEG_NONE;
+     }
+   if(l.confirmedTripId == l.tripId)
+     { why = "scatto 3.01 #" + IntegerToString(l.tripId) + " già confermato con la 3.01: risolto, nessuna pausa"; return BV3_LEG_RESOLVED; }
+   int idDay = BV3_DayKey(BV3_UtcToRome(l.tripUtc > 0 ? l.tripUtc : (datetime)l.tripId));
+   d0 = idDay;
+   if(l.tripDay > 0 && l.tripDay != idDay)
+     {
+      d0 = (l.tripDay > idDay) ? l.tripDay : idDay;
+      why = "date dello scatto 3.01 discordanti (file " + IntegerToString(l.tripDay) + ", ora " + IntegerToString(idDay) +
+            "): si usa la più tarda " + IntegerToString(d0) + "; ";
+     }
+   why += "scatto 3.01 #" + IntegerToString(l.tripId) + " non confermato: pausa 3.02 calcolata dal " + IntegerToString(d0);
+   return BV3_LEG_ACTIVE;
+  }
+// Importa uno scatto 3.01 attivo (o un blocco prudenziale non verificabile) senza mai trattare
+// come nuovo un evento già noto: se la 3.02 ha già uno scatto della stessa data o più recente, nulla.
+bool BV3_LegacyApply(BV3_RiskState &r, long legacyId, datetime legacyUtc, int d0, double startBalance, double flows,
+                     double threshold, double equity, string source)
+  {
+   if(legacyId > r.legacyTripId) r.legacyTripId = legacyId;
+   return BV3_RegisterTrip(r, legacyId, legacyUtc, d0, startBalance, flows, threshold, equity, source);
+  }

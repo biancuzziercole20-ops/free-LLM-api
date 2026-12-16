@@ -1,0 +1,5 @@
+CONFRONTO | C.01 | sequenze di richieste identiche (248 vs 248) | 0 | 0 | OK
+CONFRONTO | C.02 | nessuno scatto nel periodo (confronto valido) | 0/0 | 0/0 | OK
+CONFRONTO | C.03 | nessuna apertura in [08:00, 15:30) Roma | 0/0 | 0/0 | OK
+CONFRONTO | C.04 | procedura del venerdi' invariata | 3 | 3 | OK
+CONFRONTO | C.05 | il periodo contiene aperture | >0 | 124 | OK

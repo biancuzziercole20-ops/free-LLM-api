@@ -1,0 +1,348 @@
+//------------------------------------------------------------------
+// v3.02 — Pausa dopo lo stop interno (logica pura, senza chiamate di trading)
+// D0 = data civile di Roma dello scatto: resto della giornata senza ingressi.
+// D1 = prima data di Roma > D0, lunedi-venerdi, con almeno una sessione del simbolo
+//      effettivamente negoziata (anche ridotta): tutta D1 vietata ai nuovi ingressi.
+// D2 = data di mercato valida successiva a D1: ripresa locale solo da D2, con mercato
+//      aperto e controlli superati. Nessun timer fisso di 24/48 ore.
+// Le sessioni del simbolo (SymbolInfoSessionTrade + InpSessionExceptions) sono in ora
+// server: si intersecano con l'intervallo tra due mezzanotti di Roma.
+//------------------------------------------------------------------
+#define BMX_DS_UNKNOWN    0   // non valutato
+#define BMX_DS_WEEKEND    1   // sabato/domenica (data di Roma): mai giornata di mercato
+#define BMX_DS_CLOSED     2   // chiusura certa (nessuna sessione dichiarata, oppure storico sincronizzato senza barre)
+#define BMX_DS_OPEN       3   // giornata negoziata provata (barre/tick reali dentro le sessioni)
+#define BMX_DS_UNCERTAIN  4   // giorno trascorso senza prova certa (storico non sincronizzato o incompleto)
+#define BMX_DS_PENDING    5   // giorno corrente: apertura non ancora provata
+#define BMX_DS_FUTURE     6   // giorno futuro: solo previsione dal calendario
+
+#define BMX_PZ_NONE       0   // nessuno scatto da gestire
+#define BMX_PZ_STOP_D0    1   // giorno dello scatto: STOP INTERNO
+#define BMX_PZ_PAUSE_D1   2   // giornata di mercato da saltare (in corso o prevista)
+#define BMX_PZ_CAL_UNCERT 3   // D1 non determinabile: CALENDARIO DA VERIFICARE
+#define BMX_PZ_WAIT       4   // D1 conclusa: attesa di data valida e controlli di ripresa
+#define BMX_PZ_RESUMED    5   // ripresa locale avvenuta per questo scatto
+
+#define BMX_MAX_CAL       40
+
+datetime BmxYmdNoon(int ymd) { return BmxMakeTime(ymd/10000,(ymd/100)%100,ymd%100,12,0,0); }
+int      BmxYmdAdd(int ymd,int days) { return BmxYmd(BmxYmdNoon(ymd)+days*86400); }
+int      BmxYmdDow(int ymd) { return BmxDow(BmxYmdNoon(ymd)); }
+string   BmxYmdStr(int ymd) { return (ymd<=0) ? "-" : StringFormat("%04d.%02d.%02d",ymd/10000,(ymd/100)%100,ymd%100); }
+string   BmxStatusName(int s)
+  {
+   if(s==BMX_DS_WEEKEND)   return "weekend";
+   if(s==BMX_DS_CLOSED)    return "chiuso";
+   if(s==BMX_DS_OPEN)      return "mercato aperto";
+   if(s==BMX_DS_UNCERTAIN) return "da verificare";
+   if(s==BMX_DS_PENDING)   return "in corso, apertura non ancora provata";
+   if(s==BMX_DS_FUTURE)    return "previsto";
+   return "n/d";
+  }
+
+// intervalli negoziabili (ora server) che cadono nella data civile di Roma ymd, comprese le
+// sessioni a cavallo della mezzanotte e quelle del giorno server precedente
+void BmxRomeDayIntervals(BmxWeekSessions &ws,string sym,int ymd,BmxIntervals &out)
+  {
+   out.Clear();
+   datetime a=BmxRomeDayStartSrv(ymd);
+   datetime b=BmxRomeDayStartSrv(BmxYmdAdd(ymd,1));
+   BmxIntervals iv;
+   for(datetime d=BmxDayStart(a)-86400;d<=BmxDayStart(b);d+=86400)
+     {
+      BmxDayIntervals(ws,sym,d,iv);
+      for(int j=0;j<iv.n;j++)
+        {
+         datetime x=(iv.a[j]>a) ? iv.a[j] : a;
+         datetime y=(iv.b[j]<b) ? iv.b[j] : b;
+         if(y>x) out.Add(x,y);
+        }
+     }
+  }
+// barra [t, t+period) che si sovrappone a una sessione
+bool BmxBarInIntervals(BmxIntervals &iv,datetime t,int periodSec)
+  {
+   for(int j=0;j<iv.n;j++)
+      if(t<iv.b[j] && t+periodSec>iv.a[j]) return true;
+   return false;
+  }
+
+// Classificazione di una data di Roma.
+// declared: il simbolo dichiara sessioni (senza il ripiego 24/7); scheduled: intervalli del giorno;
+// bars: barre con tick reali dentro le sessioni (o nel giorno, se nessuna sessione e' dichiarata);
+// synced/covers: storico sincronizzato e presente prima e dopo il giorno; liveTick: tick di oggi in sessione.
+// Il calendario settimanale da solo non prova mai l'apertura di un giorno trascorso.
+int BmxClassifyRomeDay(int ymd,int today,bool declared,int scheduled,int bars,bool synced,bool covers,bool liveTick)
+  {
+   int dow=BmxYmdDow(ymd);
+   if(dow==0 || dow==6) return BMX_DS_WEEKEND;
+   if(declared && scheduled<=0) return BMX_DS_CLOSED;
+   if(ymd<today)
+     {
+      if(bars>0 && synced) return BMX_DS_OPEN;
+      if(bars<=0 && synced && covers) return BMX_DS_CLOSED;
+      return BMX_DS_UNCERTAIN;
+     }
+   if(ymd==today) return (bars>0 || liveTick) ? BMX_DS_OPEN : BMX_DS_PENDING;
+   return BMX_DS_FUTURE;
+  }
+
+struct BmxCalDays
+  {
+   int               n;
+   int               ymd[BMX_MAX_CAL];
+   int               st[BMX_MAX_CAL];
+   void              Clear() { n=0; }
+   bool              Add(int y,int s) { if(n>=BMX_MAX_CAL) return false; ymd[n]=y; st[n]=s; n++; return true; }
+   int               Find(int y) { for(int i=0;i<n;i++) if(ymd[i]==y) return i; return -1; }
+   int               StatusOf(int y) { int i=Find(y); return (i<0) ? BMX_DS_UNKNOWN : st[i]; }
+  };
+
+// record per istanza (conto/simbolo/magic), persistito in Common\Files
+struct BmxPauseRec
+  {
+   int               d0;            // data di Roma dello scatto seguito (0 = nessuno)
+   long              tripId;
+   datetime          tripUtc;
+   int               d1;            // giornata saltata confermata (o limite superiore certo), 0 = non ancora
+   int               resumedD0;     // ripresa locale avvenuta per lo scatto di questa data
+   long              resumedTripId;
+   datetime          resumeSrv;
+   datetime          resumeUtc;
+   datetime          sigFrom;       // confine dei segnali (ora server): valgono solo M15 chiuse dopo
+   void              Clear() { d0=0; tripId=0; tripUtc=0; d1=0; resumedD0=0; resumedTripId=0; resumeSrv=0; resumeUtc=0; sigFrom=0; }
+  };
+struct BmxPauseView
+  {
+   int               phase;
+   int               d0;
+   int               d1;            // confermata (d1Confirmed) o 0
+   bool              d1Confirmed;
+   bool              d1Bound;       // d1 e' un limite superiore certo (giorno precedente da verificare)
+   int               d1Pred;        // prevista dal calendario (non confermata)
+   int               d2;            // prima data utile (prevista, o oggi se confermata)
+   bool              d2Confirmed;
+   int               uncertainYmd;  // primo giorno trascorso non verificabile
+   string            why;
+   void              Clear() { phase=BMX_PZ_NONE; d0=0; d1=0; d1Confirmed=false; d1Bound=false; d1Pred=0; d2=0; d2Confirmed=false; uncertainYmd=0; why=""; }
+  };
+bool BmxPauseActive(BmxPauseRec &p) { return (p.d0>0 && p.resumedD0!=p.d0); }
+
+// Allinea il record d'istanza allo scatto del conto. Esito: 0 nessun cambiamento,
+// 1 nuovo scatto preso in carico (pausa), 2 istanza nuova: scatto gia' ripreso adottato dal conto.
+// Uno scatto con data piu' recente prevale sempre su una vecchia ripresa; la stessa data e' lo
+// stesso evento (nessuna seconda pausa); un record locale piu' recente non torna indietro.
+int BmxPauseTrack(BmxPauseRec &p,long tripId,int tripDay,datetime tripUtc,datetime tripSrv,
+                  int acctResumeD0,int acctResumeDay,datetime acctResumeUtc,datetime acctResumeSrv,int today)
+  {
+   if(tripId<=0 || tripDay<=0) return 0;
+   if(p.d0==tripDay)
+     {
+      if(tripId<p.tripId || p.tripId<=0) { p.tripId=tripId; p.tripUtc=tripUtc; }
+      return 0;
+     }
+   if(p.d0>tripDay) return 0;
+   bool hadRecord=(p.d0>0);
+   p.d0=tripDay; p.tripId=tripId; p.tripUtc=tripUtc; p.d1=0;
+   if(!hadRecord && acctResumeD0==tripDay && acctResumeDay>0 && acctResumeDay<today)
+     {
+      p.resumedD0=tripDay; p.resumedTripId=tripId; p.resumeUtc=acctResumeUtc; p.resumeSrv=acctResumeSrv;
+      if(acctResumeSrv>p.sigFrom) p.sigFrom=acctResumeSrv;
+      return 2;
+     }
+   if(tripSrv>p.sigFrom) p.sigFrom=tripSrv;
+   return 1;
+  }
+
+// Valuta la pausa sui giorni classificati (date > D0 in ordine crescente). Aggiorna p.d1 quando
+// la giornata saltata diventa certa. Con un giorno trascorso non verificabile non si anticipa lo
+// sblocco: si attende, salvo che un giorno di mercato provato e gia' concluso lo segua (allora
+// D1 e' certamente conclusa).
+void BmxPauseResolve(BmxPauseRec &p,BmxCalDays &cal,int today,BmxPauseView &v)
+  {
+   v.Clear();
+   v.d0=p.d0;
+   if(p.d0<=0) { v.phase=BMX_PZ_NONE; return; }
+   int d1=p.d1;
+   bool conf=(d1>0);
+   bool bound=false;
+   int unc=0,pred=0;
+   if(!conf)
+      for(int i=0;i<cal.n;i++)
+        {
+         int y=cal.ymd[i],s=cal.st[i];
+         if(y<=p.d0) continue;
+         if(s==BMX_DS_WEEKEND || s==BMX_DS_CLOSED) continue;
+         if(s==BMX_DS_OPEN)
+           {
+            if(unc==0) { d1=y; conf=true; }
+            else if(y<today) { d1=y; conf=true; bound=true; }
+            break;
+           }
+         if(s==BMX_DS_UNCERTAIN) { if(unc==0) unc=y; continue; }
+         if(unc==0) pred=y;                     // PENDING / FUTURE / UNKNOWN: prima candidata
+         break;
+        }
+   if(conf && p.d1!=d1) p.d1=d1;
+   v.d1=conf ? d1 : 0; v.d1Confirmed=conf; v.d1Bound=bound; v.d1Pred=conf ? 0 : pred; v.uncertainYmd=unc;
+   int base=conf ? d1 : pred;
+   if(base>0)
+      for(int i=0;i<cal.n;i++)
+        {
+         int y=cal.ymd[i],s=cal.st[i];
+         if(y<=base) continue;
+         if(s==BMX_DS_WEEKEND || s==BMX_DS_CLOSED || s==BMX_DS_UNCERTAIN) continue;
+         if(conf && y<today) continue;          // D2 gia' trascorsa (es. terminale spento): conta da oggi
+         v.d2=y; v.d2Confirmed=(s==BMX_DS_OPEN && y==today);
+         break;
+        }
+   if(p.resumedD0==p.d0) { v.phase=BMX_PZ_RESUMED; v.why="ripresa locale avvenuta"; return; }
+   if(today<=p.d0)
+     {
+      v.phase=BMX_PZ_STOP_D0;
+      v.why="stop interno del "+BmxYmdStr(p.d0)+": nessun nuovo ingresso per il resto della giornata";
+      return;
+     }
+   if(conf)
+     {
+      if(today<=d1)
+        {
+         v.phase=BMX_PZ_PAUSE_D1;
+         v.why="giornata di mercato saltata "+BmxYmdStr(d1)+" in corso";
+        }
+      else
+        {
+         v.phase=BMX_PZ_WAIT;
+         v.why="giornata saltata "+BmxYmdStr(d1)+(bound ? " (al piu' tardi)" : "")+" conclusa: attesa di mercato aperto e controlli di ripresa";
+        }
+      return;
+     }
+   if(unc>0)
+     {
+      v.phase=BMX_PZ_CAL_UNCERT;
+      v.why="giorno "+BmxYmdStr(unc)+" non verificabile (storico non sincronizzato o incompleto): sblocco non anticipato, nuovo controllo";
+      return;
+     }
+   v.phase=BMX_PZ_PAUSE_D1;
+   v.why=(pred>0) ? "giornata di mercato da saltare prevista "+BmxYmdStr(pred)+" (non ancora confermata)"
+                  : "nessuna giornata di mercato nel calendario disponibile: in attesa";
+  }
+
+// Condizioni della ripresa locale (tutte richieste). Se manca qualcosa si riprova:
+// nessun giorno arbitrario viene aggiunto.
+struct BmxResumeIn
+  {
+   bool              todayOpen;      // oggi giornata di mercato provata (tick/barre nelle sessioni)
+   bool              sessionOpen;    // sessione negoziabile adesso
+   bool              quoteFresh;     // quotazioni recenti
+   bool              connected;
+   bool              refOk;          // saldo di inizio giorno ricostruito per oggi
+   bool              riskOk;         // controlli di rischio superati
+   string            riskWhy;
+   bool              liqPending;     // liquidazione incompleta
+   bool              exposure;       // esposizione residua del bot
+   bool              ambiguous;      // attribuzione di posizioni ambigua
+   bool              permanent;      // blocco permanente del conto
+   bool              persistOk;      // stato di rischio salvato
+   void              Clear() { todayOpen=false; sessionOpen=false; quoteFresh=false; connected=false; refOk=false; riskOk=false; riskWhy=""; liqPending=false; exposure=false; ambiguous=false; permanent=false; persistOk=true; }
+  };
+bool BmxResumeGate(BmxResumeIn &in,string &why)
+  {
+   why="";
+   if(in.permanent)   { why="blocco permanente del conto"; return false; }
+   if(in.liqPending)  { why="liquidazione del bot incompleta"; return false; }
+   if(in.exposure)    { why="esposizione residua del bot"; return false; }
+   if(in.ambiguous)   { why="attribuzione di posizioni ambigua (verifica manuale)"; return false; }
+   if(!in.connected)  { why="terminale non connesso"; return false; }
+   if(!in.todayOpen)  { why="giornata di oggi non ancora provata come giornata di mercato"; return false; }
+   if(!in.sessionOpen){ why="sessione del simbolo chiusa adesso"; return false; }
+   if(!in.quoteFresh) { why="quotazioni non recenti"; return false; }
+   if(!in.refOk)      { why="saldo di inizio giorno non ancora ricostruito"; return false; }
+   if(!in.persistOk)  { why="stato di rischio non salvato"; return false; }
+   if(!in.riskOk)     { why="controlli di rischio: "+in.riskWhy; return false; }
+   return true;
+  }
+// Ripresa locale: legata allo scatto (D0/id) del record; il confine dei segnali diventa adesso.
+void BmxPauseResume(BmxPauseRec &p,datetime nowSrv,datetime nowUtc)
+  {
+   p.resumedD0=p.d0; p.resumedTripId=p.tripId; p.resumeSrv=nowSrv; p.resumeUtc=nowUtc;
+   if(nowSrv>p.sigFrom) p.sigFrom=nowSrv;
+  }
+
+// Confine dei segnali: conferme e attese di barre chiuse entro il confine (scatto/ripresa)
+// non partecipano a segnali successivi, anche nel replay dopo un riavvio. Id dei fill,
+// riscaldamento e contatori restano intatti.
+void BmxEngineDropBefore(BmxEngine &e,datetime boundarySrv,int periodSec)
+  {
+   if(boundarySrv<=0) return;
+   if(e.buy.active && e.buy.barTime+periodSec<=boundarySrv) e.buy.Clear();
+   if(e.sell.active && e.sell.barTime+periodSec<=boundarySrv) e.sell.Clear();
+   if(e.waitDir!=0 && e.waitTime+periodSec<=boundarySrv) e.ClearWait();
+  }
+// una M15 chiusa elaborata con il confine (stesso percorso dal vivo e nel replay)
+void BmxEngineStep(BmxEngine &e,datetime t,long seq,double o,double cl,double B,double J,double T,double L,
+                   BmxBarResult &r,bool allowBFirst,datetime sigFrom,int periodSec)
+  {
+   BmxEngineDropBefore(e,sigFrom,periodSec);
+   e.ProcessBar(t,seq,o,cl,B,J,T,L,r,allowBFirst);
+   BmxEngineDropBefore(e,sigFrom,periodSec);
+  }
+// la barra puo' generare un segnale operabile? (avvio/riconnessione, confine, pausa)
+bool BmxBarTradable(datetime barTime,int periodSec,datetime tradeFrom,datetime sigFrom,bool paused)
+  {
+   if(paused) return false;
+   datetime close=barTime+periodSec;
+   return (close>tradeFrom && close>sigFrom);
+  }
+
+// Attribuzione di una posizione per la liquidazione: solo simbolo + magic del bot.
+// Netting: se un deal d'ingresso della posizione ha un altro magic o simbolo, o lo storico non
+// e' verificabile, l'attribuzione e' ambigua: non si chiude, si segnala, il blocco resta.
+#define BMX_OWN_NO     0
+#define BMX_OWN_YES    1
+#define BMX_OWN_AMBIG  2
+int BmxOwnership(bool symOk,bool magicOk,bool netting,bool historyOk,int foreignEntryDeals)
+  {
+   if(!symOk || !magicOk) return BMX_OWN_NO;
+   if(!netting) return BMX_OWN_YES;
+   if(!historyOk || foreignEntryDeals>0) return BMX_OWN_AMBIG;
+   return BMX_OWN_YES;
+  }
+
+// record d'istanza <-> testo (kv con controllo d'integrita')
+string BmxPauseToStr(BmxPauseRec &p)
+  {
+   string s="";
+   s+=BV3_KvPut("pv","3.02");
+   s+=BV3_KvPut("d0",IntegerToString(p.d0));
+   s+=BV3_KvPut("tripId",IntegerToString(p.tripId));
+   s+=BV3_KvPut("tripUtc",IntegerToString((long)p.tripUtc));
+   s+=BV3_KvPut("d1",IntegerToString(p.d1));
+   s+=BV3_KvPut("resumedD0",IntegerToString(p.resumedD0));
+   s+=BV3_KvPut("resumedTripId",IntegerToString(p.resumedTripId));
+   s+=BV3_KvPut("resumeSrv",IntegerToString((long)p.resumeSrv));
+   s+=BV3_KvPut("resumeUtc",IntegerToString((long)p.resumeUtc));
+   s+=BV3_KvPut("sigFrom",IntegerToString((long)p.sigFrom));
+   return BV3_SealKv(s);
+  }
+// 0 valido, 1 assente, 2 corrotto
+int BmxPauseFromStr(string s,BmxPauseRec &p)
+  {
+   p.Clear();
+   if(StringLen(s)==0) return BV3_RD_EMPTY;
+   if(!BV3_CheckSeal(s) || BV3_KvS(s,"pv")!="3.02") return BV3_RD_CORRUPT;
+   BmxPauseRec t;
+   t.Clear();
+   t.d0=(int)BV3_KvL(s,"d0",0);
+   t.tripId=BV3_KvL(s,"tripId",0);
+   t.tripUtc=(datetime)BV3_KvL(s,"tripUtc",0);
+   t.d1=(int)BV3_KvL(s,"d1",0);
+   t.resumedD0=(int)BV3_KvL(s,"resumedD0",0);
+   t.resumedTripId=BV3_KvL(s,"resumedTripId",0);
+   t.resumeSrv=(datetime)BV3_KvL(s,"resumeSrv",0);
+   t.resumeUtc=(datetime)BV3_KvL(s,"resumeUtc",0);
+   t.sigFrom=(datetime)BV3_KvL(s,"sigFrom",0);
+   if(t.d0<0 || (t.d0>0 && t.d0<19900101) || (t.d1>0 && t.d1<=t.d0) || t.resumedD0>t.d0) return BV3_RD_CORRUPT;
+   p=t;
+   return BV3_RD_OK;
+  }
