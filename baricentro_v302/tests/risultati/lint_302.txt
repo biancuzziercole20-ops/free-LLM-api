@@ -1,0 +1,16 @@
+L9 riga 11: caratteri non Latin-1 —
+L9 riga 530: caratteri non Latin-1 –
+L9 riga 537: caratteri non Latin-1 –
+L9 riga 1225: caratteri non Latin-1 —
+L9 riga 5070: caratteri non Latin-1 —
+L9 riga 5524: caratteri non Latin-1 —
+L9 riga 5532: caratteri non Latin-1 —
+L9 riga 5562: caratteri non Latin-1 —
+L9 riga 5754: caratteri non Latin-1 —
+L9 riga 5845: caratteri non Latin-1 —
+L9 riga 6129: caratteri non Latin-1 –
+L9 riga 6131: caratteri non Latin-1 –
+L9 riga 6713: caratteri non Latin-1 –
+L9 riga 6939: caratteri non Latin-1 –
+L9 riga 6941: caratteri non Latin-1 –
+totale segnalazioni: 15

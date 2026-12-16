@@ -1,0 +1,723 @@
+//--- v3.02: stato di rischio per conto (Common\Files + latch GlobalVariable, isolato per server e Tester)
+void V3DropPending(string why)
+  {
+   if(!g_pendActive) return;
+   Log("BLOCCO","segnale "+DirStr(g_pendDir)+" della barra "+FmtSrvRome(g_pendBarTime)+" scartato: "+why);
+   g_pendActive=false;
+  }
+int V3RomeSecOfDay(datetime rome) { return (int)(rome-BmxDayStart(rome)); }
+bool V3PersistFailed(string &why)
+  {
+   why="";
+   if(g_persistFailRisk) why=g_persistWhyRisk;
+   if(g_persistFailRec) why+=(why=="" ? "" : "; ")+g_persistWhyRec;
+   return (g_persistFailRisk || g_persistFailRec);
+  }
+// esito di un salvataggio: un errore non e' mai un via libera (blocco in memoria, ingressi sospesi)
+void V3PersistResult(bool isRec,bool ok,string what)
+  {
+   bool was=isRec ? g_persistFailRec : g_persistFailRisk;
+   if(isRec) { g_persistFailRec=!ok; g_persistWhyRec=ok ? "" : what; }
+   else      { g_persistFailRisk=!ok; g_persistWhyRisk=ok ? "" : what; }
+   if(!ok && !was)
+      Log("PERSISTENZA","ERRORE: "+what+". Blocco mantenuto in memoria, protezioni e chiusure attive; nuovi ingressi sospesi "+
+          "(DATI INSUFFICIENTI), nuovo tentativo ogni 10 s");
+   else if(ok && was)
+      Log("PERSISTENZA","salvataggio di nuovo riuscito ("+(isRec ? "record della pausa" : "stato di rischio del conto")+")");
+  }
+// latch del conto: id dello scatto piu' recente, mai all'indietro (SetOnCondition: nessuna sovrascrittura)
+void V3LatchRaise(long id)
+  {
+   if(!V3Persist() || !BV3_TripIdValid(id)) return;
+   string gv=BV3_GvTrip302(V3Scope());
+   for(int k=0;k<5;k++)
+     {
+      if(!GlobalVariableCheck(gv)) { GlobalVariableSet(gv,(double)id); return; }
+      double cur=GlobalVariableGet(gv);
+      long lc=(long)cur;
+      if(BV3_TripIdValid(lc))
+        {
+         int dl=BV3_TripIdDay(lc),di=BV3_TripIdDay(id);
+         if(dl>di || (dl==di && lc<=id)) return;
+        }
+      if(GlobalVariableSetOnCondition(gv,(double)id,cur)) return;
+     }
+  }
+// unisce lo stato scritto da altre istanze (file + latch) senza mai perdere uno scatto o un blocco
+void V3RiskMergeExternal(bool logChange)
+  {
+   if(!V3Persist()) return;
+   int beforeDay=g_risk.tripDay;
+   bool beforeBlk=g_risk.ftmoBlocked;
+   string sc=V3Scope();
+   string b="";
+   if(BV3_ReadCommonEx(BV3_RiskFile302(sc),b)==0)
+     {
+      BV3_RiskState d;
+      int rc=BV3_RiskDeserialize(b,g_login,g_srvTag,d);
+      if(rc==BV3_RD_OK) BV3_RiskMerge(g_risk,d);
+      else if(rc!=BV3_RD_EMPTY)
+         BV3_LogOnce("v3riskbad","[BMX "+BV3_VARIANT_NAME+"] ATTENZIONE: file di rischio del conto non valido durante l'esecuzione: "+
+                     "si mantiene lo stato in memoria (nessun blocco perso) e il file viene riscritto");
+     }
+   bool ex=false;
+   BV3_RiskAdoptLatch(g_risk,BV3_GvReadLong(BV3_GvTrip302(sc),ex));
+   if(BV3_GvReadLong(BV3_GvBlock302(sc),ex)>0 && !g_risk.ftmoBlocked)
+     {
+      g_risk.ftmoBlocked=true;
+      g_risk.ftmoBlockedWhy="blocco permanente registrato sul conto (latch GlobalVariable)";
+     }
+   if(!logChange) return;
+   if(g_risk.tripDay>beforeDay)
+     {
+      Log("STOP_V3","scatto #"+IntegerToString(g_risk.tripId)+" del "+V3YmdStr(g_risk.tripDay)+" registrato da un'altra istanza sullo stesso conto: "+
+          "nessun nuovo ingresso per il resto della giornata e per la prossima giornata di mercato");
+      V3DropPending("stop interno registrato da un'altra istanza");
+     }
+   if(g_risk.ftmoBlocked && !beforeBlk) Log("BLOCCO_CONTO","blocco permanente registrato da un'altra istanza: "+g_risk.ftmoBlockedWhy);
+  }
+// salvataggio: unione con il file, poi latch (atomici), poi file (temporaneo + rinomina)
+bool V3RiskSave()
+  {
+   if(!V3Persist()) return true;
+   V3RiskMergeExternal(false);                     // mai sovrascrivere uno scatto piu' recente di un'altra istanza
+   string sc=V3Scope();
+   if(BV3_HasTrip(g_risk)) V3LatchRaise(g_risk.tripId);
+   if(g_risk.ftmoBlocked) GlobalVariableSet(BV3_GvBlock302(sc),1.0);
+   GlobalVariablesFlush();
+   string fn=BV3_RiskFile302(sc);
+   ResetLastError();
+   bool ok=BV3_WriteCommon(fn,BV3_RiskSerialize(g_risk));
+   V3PersistResult(false,ok,"stato di rischio del conto non scritto in Common\\Files\\"+fn+" (err "+IntegerToString(GetLastError())+")");
+   return ok;
+  }
+// id atomico per uno scatto alla data romeDay: stessa data (o piu' recente) gia' sul latch = stesso evento
+void V3ClaimTripId(int romeDay,int sod,long &id,bool &same)
+  {
+   same=false;
+   if(!V3Persist()) { id=BV3_TripIdFor(g_risk.tripId,romeDay,sod,same); return; }
+   string gv=BV3_GvTrip302(V3Scope());
+   id=BV3_MakeTripId(romeDay,sod);
+   for(int k=0;k<5;k++)
+     {
+      if(!GlobalVariableCheck(gv)) GlobalVariableSet(gv,0.0);
+      double cur=GlobalVariableGet(gv);
+      id=BV3_TripIdFor((long)cur,romeDay,sod,same);
+      if(same) return;
+      if(GlobalVariableSetOnCondition(gv,(double)id,cur)) { GlobalVariablesFlush(); return; }
+     }
+   Log("STOP_V3","ATTENZIONE: latch dello scatto non acquisito dopo 5 tentativi: scatto registrato comunque (il blocco prevale)");
+  }
+// Registra (o adotta) lo scatto del conto per la data di Roma romeDay. true = evento nuovo.
+// Unione con il file, latch atomico (stessa data = stesso evento, nessuna seconda pausa),
+// registrazione e salvataggio PRIMA di qualsiasi chiusura.
+bool V3RegisterTripNow(int romeDay,int sod,datetime utc,double sb,double fl,double thr,double eq,string src,long legacyId)
+  {
+   V3RiskMergeExternal(false);
+   if(BV3_HasTrip(g_risk) && g_risk.tripDay>=romeDay)
+     {
+      if(g_risk.tripDay==romeDay && BV3_TripDetailsMissing(g_risk) && (thr>0.0 || eq>0.0))
+        {
+         if(g_risk.tripUtc<=0) g_risk.tripUtc=utc;
+         g_risk.tripStartBalance=sb; g_risk.tripFlows=fl; g_risk.tripThreshold=thr; g_risk.tripEquity=eq; g_risk.tripSource=src;
+         V3RiskSave();
+        }
+      return false;
+     }
+   long id=0;
+   bool same=false;
+   V3ClaimTripId(romeDay,sod,id,same);
+   if(same)
+     {
+      BV3_RiskAdoptLatch(g_risk,id);
+      if(g_risk.tripDay==romeDay && BV3_TripDetailsMissing(g_risk))
+        {
+         g_risk.tripUtc=utc;
+         g_risk.tripStartBalance=sb; g_risk.tripFlows=fl; g_risk.tripThreshold=thr; g_risk.tripEquity=eq; g_risk.tripSource=src;
+        }
+      V3RiskSave();
+      return false;
+     }
+   if(legacyId>0) BV3_LegacyApply(g_risk,id,legacyId,utc,romeDay,sb,fl,thr,eq,src);
+   else BV3_RegisterTrip(g_risk,id,utc,romeDay,sb,fl,thr,eq,src);
+   V3RiskSave();
+   return true;
+  }
+// Migrazione dalla 3.01 in SOLA LETTURA (file BV3_risk_<login> e latch BV3_TRIP_/CONF_/FTMOV_).
+// Uno stop 3.01 non confermato diventa una pausa 3.02 con la stessa data D0; uno gia' confermato
+// resta risolto; le conferme 3.01 non risolvono mai eventi 3.02; dati illeggibili = blocco prudenziale.
+void V3LegacyCheck(bool atLoad)
+  {
+   if(!V3Persist()) return;
+   datetime nu=V3NowUtc();
+   if(!atLoad && g_legacyLastCheck>0 && nu-g_legacyLastCheck<60) return;
+   g_legacyLastCheck=nu;
+   string s1=V3Scope301();
+   string fn=BV3_RiskFile301(s1);
+   string blob="";
+   int rr=BV3_ReadCommonEx(fn,blob);
+   bool e1=false,e2=false,e3=false;
+   long gT=BV3_GvReadLong(BV3_GvTrip301(s1),e1);
+   long gC=BV3_GvReadLong(BV3_GvConf301(s1),e2);
+   long gF=BV3_GvReadLong(BV3_GvFtmo301(s1),e3);
+   BV3_Legacy301 l;
+   BV3_LegacyParse(blob,(rr!=1),g_login,gT,gC,(gF>0),l);
+   bool changed=false;
+   if(l.ftmoBlocked && !g_risk.ftmoBlocked)
+     {
+      g_risk.ftmoBlocked=true;
+      g_risk.ftmoBlockedWhy="stato 3.01: "+l.ftmoBlockedWhy;
+      changed=true;
+      Log("MIGRAZIONE","blocco permanente della 3.01 adottato: "+l.ftmoBlockedWhy+" (BLOCCO CONTO, non decade per calendario)");
+     }
+   int d0=0;
+   string why="";
+   int v=BV3_LegacyVerdict(l,(e1 || e2 || e3),g_risk.legacyTripId,g_risk.legacyDone,d0,why);
+   if(v==BV3_LEG_RESOLVED)
+     {
+      g_risk.legacyTripId=l.tripId;
+      changed=true;
+      Log("MIGRAZIONE",why);
+     }
+   else if(v==BV3_LEG_ACTIVE)
+     {
+      datetime lu=(l.tripUtc>0) ? l.tripUtc : (datetime)l.tripId;
+      datetime lr=BmxUtcToRome(lu);
+      int sod=(BmxYmd(lr)==d0) ? V3RomeSecOfDay(lr) : 0;
+      bool isNew=V3RegisterTripNow(d0,sod,lu,l.dayStartBalance,l.netFlows,l.tripThreshold,l.tripEquity,
+                                   "migrazione 3.01 (scatto #"+IntegerToString(l.tripId)+" non confermato)",l.tripId);
+      if(l.tripId>g_risk.legacyTripId) g_risk.legacyTripId=l.tripId;
+      changed=true;
+      Log("MIGRAZIONE",why+(isNew ? ": blocco attivo conservato come pausa 3.02" : ": gia' coperto da uno scatto 3.02 della stessa data o piu' recente"));
+     }
+   else if(v==BV3_LEG_UNVERIFIABLE)
+     {
+      int today=V3TodayRome();
+      V3RegisterTripNow(today,V3RomeSecOfDay(V3RomeNow()),nu,0.0,0.0,0.0,0.0,"migrazione 3.01 non verificabile: blocco prudenziale",0);
+      changed=true;
+      Log("MIGRAZIONE","ATTENZIONE: "+why+" ("+fn+"): migrazione non verificabile, BLOCCO PRUDENZIALE con pausa calcolata da oggi "+
+          V3YmdStr(today)+". Il file 3.01 non viene modificato ne' cancellato");
+     }
+   if(atLoad && !g_risk.legacyDone) { g_risk.legacyDone=true; changed=true; }
+   if(changed) V3RiskSave();
+  }
+string V3RiskTripStr()
+  {
+   if(!BV3_HasTrip(g_risk)) return "nessuno scatto registrato sul conto";
+   string s="scatto #"+IntegerToString(g_risk.tripId)+" del "+V3YmdStr(g_risk.tripDay)+
+            (g_risk.tripUtc>0 ? " ("+V3UtcRomeStr(g_risk.tripUtc)+")" : "");
+   if(!BV3_TripDetailsMissing(g_risk))
+      s+=", saldo iniziale "+V3Money(g_risk.tripStartBalance)+", soglia "+V3Money(g_risk.tripThreshold)+", equity "+V3Money(g_risk.tripEquity);
+   if(g_risk.tripSource!="") s+=" ["+g_risk.tripSource+"]";
+   return s;
+  }
+void V3RiskLoad()
+  {
+   BV3_RiskInit(g_risk,g_login,g_srvTag);
+   g_testerStateIgnored=false;
+   if(!V3Persist()) { Log("STOP_V3","Strategy Tester senza persistenza: stato di rischio della sola sessione di test"); return; }
+   string sc=V3Scope();
+   string fn=BV3_RiskFile302(sc);
+   bool exT=false,exB=false;
+   long gt=BV3_GvReadLong(BV3_GvTrip302(sc),exT);
+   long gb=BV3_GvReadLong(BV3_GvBlock302(sc),exB);
+   string b="";
+   int rr=BV3_ReadCommonEx(fn,b);
+   int rc=BV3_RD_EMPTY;
+   if(rr==2) rc=BV3_RD_CORRUPT;
+   else if(rr==0) rc=BV3_RiskDeserialize(b,g_login,g_srvTag,g_risk);
+   if(rc!=BV3_RD_OK) BV3_RiskInit(g_risk,g_login,g_srvTag);
+   int today=V3TodayRome();
+   if(g_isTester && ((rc==BV3_RD_OK && g_risk.tripDay>today) || BV3_TripIdDay(gt)>today))
+     {
+      BV3_RiskInit(g_risk,g_login,g_srvTag);
+      g_testerStateIgnored=true;
+      Log("STOP_V3","Strategy Tester: lo stato persistito ("+fn+") contiene uno scatto successivo all'istante simulato: "+
+          "non usato in questa prova (nessuna lettura ne' scrittura). Per prove ripetute: InpPersistInTester=false");
+      return;
+     }
+   string msg="";
+   bool bad=false;
+   if(rc==BV3_RD_OK) msg="stato di rischio 3.02 del conto ripreso da Common\\Files\\"+fn;
+   else if(rc==BV3_RD_EMPTY) msg="nessun file di rischio 3.02 del conto (primo avvio della 3.02 su questo conto/server)";
+   else
+     {
+      bad=true;
+      string q=fn+".corrotto_"+IntegerToString((long)V3NowUtc());
+      bool cp=FileCopy(fn,FILE_COMMON,q,FILE_COMMON);
+      msg="ATTENZIONE: file di rischio 3.02 non valido ("+(rc==BV3_RD_FOREIGN ? "di un altro conto/server" : "controllo d'integrita' fallito o illeggibile")+
+          "); copia conservata come "+(cp ? q : "(copia non riuscita: originale lasciato intatto)")+"; recupero da latch, record d'istanza e dati 3.01";
+     }
+   BV3_RiskAdoptLatch(g_risk,gt);
+   if(gb>0 && !g_risk.ftmoBlocked) { g_risk.ftmoBlocked=true; g_risk.ftmoBlockedWhy="blocco permanente registrato sul conto (latch GlobalVariable)"; }
+   if(bad && (!exT || !exB))
+     {
+      // file non valido e latch del conto assenti: impossibile sapere se uno scatto era attivo
+      V3RegisterTripNow(today,V3RomeSecOfDay(V3RomeNow()),V3NowUtc(),0.0,0.0,0.0,0.0,
+                        "blocco prudenziale: file di rischio non valido e latch del conto assenti",0);
+      msg+="; latch del conto assenti: BLOCCO PRUDENZIALE (pausa calcolata da oggi "+V3YmdStr(today)+", verificare il conto)";
+     }
+   if(!GlobalVariableCheck(BV3_GvTrip302(sc)))  GlobalVariableSet(BV3_GvTrip302(sc),0.0);   // presenza = latch noti
+   if(!GlobalVariableCheck(BV3_GvBlock302(sc))) GlobalVariableSet(BV3_GvBlock302(sc),g_risk.ftmoBlocked ? 1.0 : 0.0);
+   Log("STOP_V3",msg+" | "+V3RiskTripStr()+(g_risk.ftmoBlocked ? " | BLOCCO CONTO: "+g_risk.ftmoBlockedWhy : ""));
+   if(BV3_HasTrip(g_risk) && g_risk.tripDay>today)
+      Log("STOP_V3","ATTENZIONE: scatto con data "+V3YmdStr(g_risk.tripDay)+" successiva a oggi "+V3YmdStr(today)+
+          " (orologio o fuso da verificare): pausa mantenuta in modo prudente");
+   V3LegacyCheck(true);
+   V3RiskSave();
+  }
+void V3RiskRefresh()
+  {
+   datetime now=NowServer();
+   if(g_riskLastRefresh>0 && now-g_riskLastRefresh<2) return;
+   g_riskLastRefresh=now;
+   V3RiskMergeExternal(true);
+  }
+
+//--- v3.02: record della pausa per istanza (conto/simbolo/magic) in Common\Files
+string V3PauseFile()
+  {
+   return "BMX_P302_"+(g_isTester ? "T_" : "")+g_srvTag+"_"+IntegerToString(g_login)+"_"+SanitizeName(g_sym)+"_"+IntegerToString(InpMagic)+".state";
+  }
+bool V3PauseSave()
+  {
+   if(!V3Persist()) return true;
+   string fn=V3PauseFile();
+   ResetLastError();
+   bool ok=BV3_WriteCommon(fn,BmxPauseToStr(g_pause));
+   V3PersistResult(true,ok,"record della pausa non scritto in Common\\Files\\"+fn+" (err "+IntegerToString(GetLastError())+")");
+   return ok;
+  }
+void V3PauseLoad()
+  {
+   g_pause.Clear();
+   g_pv.Clear();
+   g_cal.Clear();
+   g_calLastHeavy=0; g_calLastToday=0;
+   ArrayResize(g_calCacheYmd,0); ArrayResize(g_calCacheSt,0);
+   g_pauseLastMsg=""; g_resumeLastWhy=""; g_resumeLastTry=0;
+   if(!V3Persist()) return;
+   string fn=V3PauseFile();
+   string b="";
+   int rr=BV3_ReadCommonEx(fn,b);
+   int rc=BV3_RD_EMPTY;
+   if(rr==2) rc=BV3_RD_CORRUPT;
+   else if(rr==0) rc=BmxPauseFromStr(b,g_pause);
+   if(rc==BV3_RD_CORRUPT)
+     {
+      g_pause.Clear();
+      string q=fn+".corrotto_"+IntegerToString((long)V3NowUtc());
+      bool cp=FileCopy(fn,FILE_COMMON,q,FILE_COMMON);
+      Log("PAUSA","ATTENZIONE: record della pausa non valido: copia conservata come "+(cp ? q : "(copia non riuscita)")+
+          "; ricostruzione prudente dallo stato del conto (una ripresa non verificabile non viene presunta)");
+     }
+   else if(rc==BV3_RD_OK && g_pause.d0>0)
+      Log("PAUSA","record della pausa ripreso: scatto del "+V3YmdStr(g_pause.d0)+
+          (g_pause.resumedD0==g_pause.d0 ? ", ripresa locale gia' avvenuta "+V3UtcRomeStr(g_pause.resumeUtc) : ", pausa in corso")+
+          (g_pause.d1>0 ? ", giornata saltata "+V3YmdStr(g_pause.d1) : "")+", confine dei segnali "+FmtSrvRome(g_pause.sigFrom));
+   // record dell'istanza piu' recente dello stato del conto (file del conto perso): lo scatto non si perde
+   if(g_pause.d0>0 && (!BV3_HasTrip(g_risk) || g_pause.d0>g_risk.tripDay))
+     {
+      int sod=(BV3_TripIdValid(g_pause.tripId) && BV3_TripIdDay(g_pause.tripId)==g_pause.d0) ? (int)(g_pause.tripId%100000) : 0;
+      V3RegisterTripNow(g_pause.d0,sod,g_pause.tripUtc,0.0,0.0,0.0,0.0,"ripristinato dal record della pausa dell'istanza",0);
+      Log("PAUSA","stato del conto privo dello scatto del "+V3YmdStr(g_pause.d0)+" presente nel record d'istanza: scatto ripristinato sul conto");
+     }
+  }
+bool V3PauseActive()
+  {
+   if(BV3_HasTrip(g_risk) && g_risk.tripDay>g_pause.d0) return true;   // scatto del conto non ancora preso in carico
+   return BmxPauseActive(g_pause);
+  }
+
+//--- v3.02: calendario di mercato del simbolo (giorni di Roma dopo D0)
+bool V3SymbolDeclaresSessions(string sym)
+  {
+   for(int d=0;d<7;d++)
+     {
+      datetime f=0,t=0;
+      if(SymbolInfoSessionTrade(sym,(ENUM_DAY_OF_WEEK)d,0,f,t)) return true;
+     }
+   return false;
+  }
+int V3CalCached(int ymd)
+  {
+   for(int i=0;i<ArraySize(g_calCacheYmd);i++) if(g_calCacheYmd[i]==ymd) return g_calCacheSt[i];
+   return BMX_DS_UNKNOWN;
+  }
+void V3CalCache(int ymd,int st)
+  {
+   int n=ArraySize(g_calCacheYmd);
+   if(n>=200) { ArrayRemove(g_calCacheYmd,0,1); ArrayRemove(g_calCacheSt,0,1); n--; }
+   ArrayResize(g_calCacheYmd,n+1); ArrayResize(g_calCacheSt,n+1);
+   g_calCacheYmd[n]=ymd; g_calCacheSt[n]=st;
+  }
+// barre M15 con tick reali dentro le sessioni del giorno [a,b) (ora server); -1 = storico non disponibile
+int V3CountTradedBars(datetime a,datetime b,BmxIntervals &iv)
+  {
+   int nb=Bars(g_sym,g_tf,a,b-1);
+   if(nb<=0) return (nb==0) ? 0 : -1;
+   MqlRates r[];
+   int n=CopyRates(g_sym,g_tf,a,b-1,r);
+   if(n<0) return -1;
+   int c=0;
+   for(int i=0;i<n;i++)
+      if(r[i].time>=a && r[i].time<b && r[i].tick_volume>0 && BmxBarInIntervals(iv,r[i].time,g_periodSec)) c++;
+   return c;
+  }
+// tick di oggi (data di Roma) dentro una sessione negoziabile
+bool V3LiveTickToday(int today,BmxWeekSessions &ws)
+  {
+   MqlTick t;
+   if(!SymbolInfoTick(g_sym,t) || t.time<=0) return false;
+   if(BmxYmd(BmxServerToRome(t.time))!=today) return false;
+   return BmxSessionOpenAt(ws,g_sym,t.time);
+  }
+// Classifica i giorni di Roma da D0+1 (al massimo gli ultimi 30) a oggi+10. Il lavoro sullo storico
+// (Bars/CopyRates) gira al massimo ogni 60 s o al cambio di giorno; i giorni trascorsi con esito
+// definitivo restano in cache; il tick di oggi si controlla a ogni chiamata (economico).
+void V3CalUpdate(int today,bool force)
+  {
+   datetime nowSrv=NowServer();
+   bool heavy=(force || g_calLastHeavy==0 || nowSrv-g_calLastHeavy>=60 || today!=g_calLastToday);
+   if(!heavy)
+     {
+      int i=g_cal.Find(today);
+      if(i>=0 && g_cal.st[i]==BMX_DS_PENDING && V3LiveTickToday(today,g_calWs)) g_cal.st[i]=BMX_DS_OPEN;
+      return;
+     }
+   g_calLastHeavy=nowSrv;
+   g_calLastToday=today;
+   g_cal.Clear();
+   LoadWeekSessions(g_sym,g_calWs);
+   bool declared=V3SymbolDeclaresSessions(g_sym);
+   bool synced=(bool)SeriesInfoInteger(g_sym,g_tf,SERIES_SYNCHRONIZED);
+   datetime firstBar=(datetime)SeriesInfoInteger(g_sym,g_tf,SERIES_FIRSTDATE);
+   datetime lastBar=(datetime)SeriesInfoInteger(g_sym,g_tf,SERIES_LASTBAR_DATE);
+   int from=BmxYmdAdd(g_pause.d0,1);
+   int floorDay=BmxYmdAdd(today,-30);
+   if(from<floorDay) from=floorDay;
+   int limit=BmxYmdAdd(today,10);
+   for(int y=from;y<=limit && g_cal.n<BMX_MAX_CAL;y=BmxYmdAdd(y,1))
+     {
+      int st=(y<today) ? V3CalCached(y) : BMX_DS_UNKNOWN;
+      if(st==BMX_DS_UNKNOWN)
+        {
+         BmxIntervals iv;
+         BmxRomeDayIntervals(g_calWs,g_sym,y,iv);
+         int sched=iv.n;
+         int dow=BmxYmdDow(y);
+         int bars=0;
+         bool cov=false,live=false,syn=synced;
+         if(dow!=0 && dow!=6 && sched>0 && y<=today)
+           {
+            datetime a=BmxRomeDayStartSrv(y);
+            datetime b=BmxRomeDayStartSrv(BmxYmdAdd(y,1));
+            bars=V3CountTradedBars(a,b,iv);
+            if(bars<0) { bars=0; syn=false; }
+            cov=(firstBar>0 && firstBar<=a && lastBar>=b);
+            if(y==today) live=V3LiveTickToday(today,g_calWs);
+           }
+         // senza sessioni dichiarate vale il ripiego 24/7: una chiusura arriva solo da InpSessionExceptions
+         st=BmxClassifyRomeDay(y,today,(declared || sched<=0),sched,bars,syn,cov,live);
+         if(y<today && (st==BMX_DS_OPEN || st==BMX_DS_CLOSED || st==BMX_DS_WEEKEND)) V3CalCache(y,st);
+        }
+      g_cal.Add(y,st);
+     }
+  }
+
+//--- v3.02: stato leggibile della pausa (pannello, log, decisione)
+bool V3ResumedToday()
+  {
+   return (g_pause.d0>0 && g_pause.resumedD0==g_pause.d0 && g_pause.resumeUtc>0 &&
+           BmxYmd(BmxUtcToRome(g_pause.resumeUtc))==V3TodayRome());
+  }
+string V3PauseLabel()
+  {
+   if(g_risk.ftmoBlocked) return "BLOCCO CONTO";
+   int today=V3TodayRome();
+   bool act=V3PauseActive();
+   if((g_dd.locked && g_dd.ymd==today) || (act && BV3_HasTrip(g_risk) && g_risk.tripDay>=today)) return "STOP INTERNO";
+   if(g_dd.liqPending || g_ambiguous) return "LIQUIDAZIONE PENDENTE";
+   string pw="";
+   bool pf=V3PersistFailed(pw);
+   if(act)
+     {
+      if(g_risk.tripDay>g_pause.d0) return "PAUSA GIORNATA DI MERCATO";
+      if(g_pv.phase==BMX_PZ_CAL_UNCERT) return "CALENDARIO DA VERIFICARE";
+      if(g_pv.phase==BMX_PZ_WAIT) return pf ? "DATI INSUFFICIENTI" : "ATTESA CONDIZIONI DI RIPRESA";
+      return "PAUSA GIORNATA DI MERCATO";
+     }
+   if(pf || !g_dd.refValid) return "DATI INSUFFICIENTI";
+   if(V3ResumedToday()) return "RIPRESA LOCALE — ATTESA NUOVO SEGNALE";
+   return "ATTESA NUOVO SEGNALE";
+  }
+string V3PauseWhy()
+  {
+   if(BV3_HasTrip(g_risk) && g_risk.tripDay>g_pause.d0)
+      return "scatto #"+IntegerToString(g_risk.tripId)+" del "+V3YmdStr(g_risk.tripDay)+" in presa in carico";
+   string w=g_pv.why;
+   if(g_pv.phase==BMX_PZ_WAIT && g_resumeLastWhy!="") w+=" — manca: "+g_resumeLastWhy;
+   return w;
+  }
+string V3PauseReeval()
+  {
+   if(g_pv.phase==BMX_PZ_CAL_UNCERT) return "storico sincronizzato del simbolo (nuovo controllo ogni 60 s)";
+   if(g_pv.d2>0) return "dal "+V3YmdStr(g_pv.d2)+(g_pv.d2Confirmed ? "" : " (prevista)")+", a mercato aperto e con i controlli superati";
+   return "fine della giornata di mercato saltata e controlli di ripresa";
+  }
+string V3PauseLines()
+  {
+   int today=V3TodayRome();
+   string s="Stop/pausa: "+V3PauseLabel()+"\n";
+   bool refOk=(g_dd.refValid && g_dd.ymd==today);
+   s+="Riferimento 00:00 Roma: "+(refOk ? V3Money(g_dd.refBalance)+" ("+DdSourceStr()+")" : "non disponibile")+
+      " | equity "+V3Money(AccountInfoDouble(ACCOUNT_EQUITY))+
+      " | soglia "+(refOk ? V3Money(BmxDdThreshold(g_dd.refBalance,MaxDailyLossPercent,g_dd.flow)) : "n/d")+
+      ((refOk && MathAbs(g_dd.flow)>=0.005) ? " (flussi "+V3Money(g_dd.flow)+")" : "")+"\n";
+   if(BV3_HasTrip(g_risk))
+     {
+      s+="Ultimo scatto: "+V3RiskTripStr()+"\n";
+      if(g_pause.d0>0 && g_pause.d0==g_risk.tripDay)
+        {
+         string d1="da determinare";
+         if(g_pv.d1Confirmed) d1=V3YmdStr(g_pv.d1)+" CONFERMATA"+(g_pv.d1Bound ? " (al piu' tardi)" : "");
+         else if(g_pause.d1>0) d1=V3YmdStr(g_pause.d1)+" CONFERMATA";
+         else if(g_pv.d1Pred>0) d1=V3YmdStr(g_pv.d1Pred)+" prevista";
+         s+="Giornata saltata (D1): "+d1+" | prima data utile (D2): "+
+            (g_pv.d2>0 ? V3YmdStr(g_pv.d2)+(g_pv.d2Confirmed ? " confermata" : " prevista") : "da determinare")+"\n";
+         if(g_pause.resumedD0==g_pause.d0)
+            s+="RIPRESA LOCALE: "+V3UtcRomeStr(g_pause.resumeUtc)+" — solo segnali su M15 chiuse dopo "+FmtSrvRome(g_pause.sigFrom)+"\n";
+        }
+     }
+   s+="Liquidazione: "+(g_ambiguous ? "SOSPESA, attribuzione ambigua ("+g_ambiguousWhy+")"
+                                    : (g_dd.liqPending ? "in corso: "+OurTicketsStr() : "nessuna esposizione del bot da chiudere"))+"\n";
+   if(V3PauseActive()) s+="Motivo: "+V3PauseWhy()+"\n";
+   string pw="";
+   if(V3PersistFailed(pw)) s+="DATI INSUFFICIENTI: "+pw+"\n";
+   return s;
+  }
+string V3PauseStatusStr()
+  {
+   string s=V3RiskTripStr();
+   if(BV3_HasTrip(g_risk) && g_pause.d0==g_risk.tripDay)
+     {
+      if(g_pause.resumedD0==g_pause.d0) s+=", ripresa locale "+V3UtcRomeStr(g_pause.resumeUtc);
+      else
+        {
+         s+=", "+V3PauseLabel();
+         if(g_pv.d1Confirmed) s+=", giornata saltata "+V3YmdStr(g_pv.d1)+" confermata";
+         else if(g_pv.d1Pred>0) s+=", giornata saltata prevista "+V3YmdStr(g_pv.d1Pred);
+         if(g_pv.d2>0) s+=", prima data utile "+V3YmdStr(g_pv.d2)+(g_pv.d2Confirmed ? " (confermata)" : " (prevista)");
+        }
+     }
+   return s;
+  }
+bool V3RiskBlocked(string &why)
+  {
+   why="";
+   if(g_risk.ftmoBlocked)
+     {
+      why="BLOCCO CONTO: "+g_risk.ftmoBlockedWhy+" (nessun ingresso nella fase; non decade per calendario)";
+      return true;
+     }
+   if(V3PauseActive())
+     {
+      why=V3PauseLabel()+": "+V3PauseWhy();
+      return true;
+     }
+   string pw="";
+   if(V3PersistFailed(pw))
+     {
+      why="DATI INSUFFICIENTI: "+pw+" (blocco mantenuto in memoria, nuovo tentativo ogni 10 s)";
+      return true;
+     }
+   return false;
+  }
+// Scatto del modulo giornaliero (autorita' dello stop interno): registrato per il conto PRIMA della
+// liquidazione; la pausa dell'istanza (confine dei segnali, pendente scartato) parte subito.
+void V3TripFromDd(double eq,double thr,datetime lockSrv,string src)
+  {
+   datetime srv=(lockSrv>0) ? lockSrv : NowServer();
+   datetime rome=BmxServerToRome(srv);
+   int day=BmxYmd(rome);
+   bool refOk=(g_dd.refValid && g_dd.ymd==day);
+   double sb=refOk ? g_dd.refBalance : 0.0;
+   double fl=refOk ? g_dd.flow : 0.0;
+   datetime utc=BmxServerToUtc(srv);
+   bool isNew=V3RegisterTripNow(day,V3RomeSecOfDay(rome),utc,sb,fl,thr,eq,src,0);
+   V3PauseUpdate(true);
+   string pw="";
+   bool pf=V3PersistFailed(pw);
+   if(isNew)
+      Log("STOP_V3","SCATTO #"+IntegerToString(g_risk.tripId)+" ("+src+"): data di Roma "+V3YmdStr(day)+", "+FmtSrvRome(srv)+
+          " (UTC "+FmtT(utc)+"), saldo di inizio giorno "+V3Money(sb)+", flussi "+V3Money(fl)+", soglia "+V3Money(thr)+", equity "+V3Money(eq)+
+          ". Nessun nuovo ingresso per il resto della giornata e per la prossima giornata di mercato di "+g_sym+
+          "; ripresa locale solo dalla data di mercato successiva, con mercato aperto e controlli superati"+
+          (pf ? ". ATTENZIONE: "+pw+": blocco mantenuto in memoria" : ""));
+   else
+      Log("STOP_V3","scatto del "+V3YmdStr(day)+" gia' registrato sul conto (#"+IntegerToString(g_risk.tripId)+"): stesso evento, nessuna nuova pausa");
+  }
+void V3OnInternalTrip(double eq,double thr) { V3TripFromDd(eq,thr,g_dd.lockSrv,"stop interno "+DdPctStr()+"%"); }
+// stato giornaliero gia' bloccato oggi (riavvio, file del modulo giornaliero anche della 3.01) senza scatto di oggi sul conto
+void V3AdoptDdLock()
+  {
+   int today=V3TodayRome();
+   if(!g_dd.locked || g_dd.ymd!=today) return;
+   if(BV3_HasTrip(g_risk) && g_risk.tripDay>=today) return;
+   V3TripFromDd(g_dd.lockEquity,g_dd.lockThreshold,g_dd.lockSrv,"stato giornaliero gia' bloccato oggi al riavvio");
+  }
+void V3EvalEquityPath()
+  {
+   int today=V3TodayRome();
+   if(g_isTester) { g_risk.pathUnknown=false; return; }
+   if(InpEquityPathAckDay>0 && InpEquityPathAckDay==today)
+     {
+      if(g_risk.pathUnknown) Log("EQUITY","percorso di equity di oggi dichiarato verificato manualmente (InpEquityPathAckDay)");
+      g_risk.pathUnknown=false;
+      return;
+     }
+   if(g_risk.pathUnknown) return;                   // persistente per il giorno
+   if(!BV3_EquityPathKnown(g_risk,today,BmxRomeDayStartSrv(today),V3NowUtc(),NowServer(),InpEquityGapMaxSec,InpEquityPathAckDay))
+     {
+      g_risk.pathUnknown=true;
+      Log("EQUITY","percorso di equity di oggi non ricostruibile (EA non attivo con esposizione o operativita' durante il buco): "+
+          "NON VERIFICABILE fino alla verifica manuale (InpEquityPathAckDay="+IntegerToString(today)+") o al nuovo giorno");
+      V3RiskSave();
+     }
+  }
+// mezzanotte di Roma: nuovo riferimento contabile; scatto e pausa NON si toccano
+void V3RiskSyncDay()
+  {
+   if(!g_dd.refValid) return;
+   if(g_risk.day!=g_dd.ymd)
+     {
+      BV3_RiskRollover(g_risk,g_dd.ymd,g_dd.refBalance,g_dd.flow);
+      V3EvalEquityPath();
+      V3RiskSave();
+      if(V3PauseActive())
+         Log("STOP_V3","giorno "+V3YmdStr(g_dd.ymd)+": nuovo riferimento "+V3Money(g_dd.refBalance)+"; pausa dello scatto #"+
+             IntegerToString(g_risk.tripId)+" del "+V3YmdStr(g_risk.tripDay)+" MANTENUTA (il cambio di data non la cancella)");
+      return;
+     }
+   g_risk.dayStartBalance=g_dd.refBalance;
+   g_risk.netFlows=g_dd.flow;
+  }
+// tutte le condizioni della ripresa locale; se ne manca una si riprova, senza aggiungere giorni
+bool V3ResumeCheck(int today,string &why)
+  {
+   BmxResumeIn ri;
+   ri.Clear();
+   ri.permanent=g_risk.ftmoBlocked;
+   ri.liqPending=g_dd.liqPending;
+   ri.exposure=OurExposure();
+   ri.ambiguous=g_ambiguous;
+   ri.connected=(g_isTester || (bool)TerminalInfoInteger(TERMINAL_CONNECTED));
+   ri.todayOpen=(g_cal.StatusOf(today)==BMX_DS_OPEN);
+   BmxWeekSessions ws;
+   LoadWeekSessions(g_sym,ws);
+   ri.sessionOpen=(BmxSessionOpenAt(ws,g_sym,NowServer()) && !g_weekendFreeze);
+   ri.quoteFresh=BV3_QuoteFresh(g_sym,InpMaxTickAgeSec);
+   ri.refOk=(g_dd.refValid && g_dd.ymd==today);
+   string pw="";
+   ri.persistOk=!V3PersistFailed(pw);
+   if(!ri.permanent && !ri.liqPending && !ri.exposure && !ri.ambiguous && ri.connected && ri.todayOpen &&
+      ri.sessionOpen && ri.quoteFresh && ri.refOk && ri.persistOk)
+     {
+      BV3_DecisionInput in;
+      V3BuildInput(0,0.0,false,0,true,"",false,false,in);
+      ri.riskOk=BV3_ResumeRiskGate(g_prof,in,ri.riskWhy);
+     }
+   return BmxResumeGate(ri,why);
+  }
+// Pausa dell'istanza: presa in carico dello scatto, calendario D1/D2, ripresa locale.
+// Chiamata dal battito (tick e timer) e subito dopo ogni scatto; nessun return anticipato altrove.
+void V3PauseUpdate(bool force)
+  {
+   datetime nowSrv=NowServer();
+   int today=BmxYmd(BmxServerToRome(nowSrv));
+   //--- 1) presa in carico dello scatto del conto (stesso evento = nessuna seconda pausa)
+   if(BV3_HasTrip(g_risk))
+     {
+      datetime tripSrv=(g_risk.tripUtc>0) ? BmxUtcToServer(g_risk.tripUtc) : nowSrv;
+      datetime resSrv=(g_risk.resumeUtc>0) ? BmxUtcToServer(g_risk.resumeUtc) : 0;
+      int tr=BmxPauseTrack(g_pause,g_risk.tripId,g_risk.tripDay,g_risk.tripUtc,tripSrv,
+                           g_risk.resumeD0,g_risk.resumeDay,g_risk.resumeUtc,resSrv,today);
+      if(tr==1)
+        {
+         V3DropPending("pausa dopo lo stop interno del "+V3YmdStr(g_pause.d0));
+         BmxEngineDropBefore(g_eng,g_pause.sigFrom,g_periodSec);
+         g_pv.Clear();
+         g_pauseLastMsg=""; g_resumeLastWhy="";
+         V3PauseSave();
+         SaveState();
+         Log("PAUSA","scatto #"+IntegerToString(g_pause.tripId)+" del "+V3YmdStr(g_pause.d0)+" preso in carico ("+g_sym+", magic "+
+             IntegerToString(InpMagic)+"): conferme BUY/SELL e attese chiuse entro "+FmtSrvRome(g_pause.sigFrom)+
+             " invalidate; nessun nuovo ingresso, inversione o coda fino alla ripresa locale");
+         force=true;
+        }
+      else if(tr==2)
+        {
+         V3PauseSave();
+         Log("PAUSA","istanza nuova: lo scatto #"+IntegerToString(g_pause.tripId)+" del "+V3YmdStr(g_pause.d0)+
+             " risulta gia' ripreso sul conto ("+V3UtcRomeStr(g_pause.resumeUtc)+"): nessuna pausa per questa istanza");
+        }
+     }
+   if(g_pause.d0<=0) { g_pv.Clear(); return; }
+   if(g_pause.resumedD0==g_pause.d0)
+     {
+      g_pv.Clear(); g_pv.phase=BMX_PZ_RESUMED; g_pv.d0=g_pause.d0; g_pv.d1=g_pause.d1; g_pv.d1Confirmed=(g_pause.d1>0);
+      g_pv.why="ripresa locale avvenuta";
+      return;
+     }
+   //--- 2) calendario: D1 (giornata di mercato saltata) e D2 (prima data utile)
+   V3CalUpdate(today,force);
+   int oldD1=g_pause.d1;
+   BmxPauseResolve(g_pause,g_cal,today,g_pv);
+   if(g_pause.d1!=oldD1)
+     {
+      V3PauseSave();
+      Log("PAUSA","giornata di mercato saltata CONFERMATA: "+V3YmdStr(g_pause.d1)+
+          (g_pv.d1Bound ? " (al piu' tardi: un giorno precedente non e' verificabile)" : "")+
+          " — prova: barre/tick reali dentro le sessioni del simbolo");
+     }
+   string msg=V3PauseLabel()+" | "+g_pv.why;
+   if(msg!=g_pauseLastMsg)
+     {
+      g_pauseLastMsg=msg;
+      Log("PAUSA",msg+" | D1 "+(g_pv.d1Confirmed ? V3YmdStr(g_pv.d1)+" confermata" : (g_pv.d1Pred>0 ? V3YmdStr(g_pv.d1Pred)+" prevista" : "n/d"))+
+          " | D2 "+(g_pv.d2>0 ? V3YmdStr(g_pv.d2)+(g_pv.d2Confirmed ? " confermata" : " prevista") : "n/d"));
+     }
+   //--- 3) ripresa locale (solo da D2, con mercato aperto e controlli superati)
+   if(g_pv.phase!=BMX_PZ_WAIT) return;
+   if(!force && g_resumeLastTry>0 && nowSrv-g_resumeLastTry<2) return;
+   g_resumeLastTry=nowSrv;
+   string why="";
+   if(!V3ResumeCheck(today,why))
+     {
+      if(why!=g_resumeLastWhy)
+        {
+         g_resumeLastWhy=why;
+         Log("RIPRESA","condizioni di ripresa non ancora soddisfatte: "+why+" (nuovo controllo automatico, nessun giorno aggiunto)");
+        }
+      return;
+     }
+   datetime nu=V3NowUtc();
+   BmxPauseResume(g_pause,nowSrv,nu);
+   if(g_tradeFrom<nowSrv) g_tradeFrom=nowSrv;
+   V3DropPending("ripresa locale: valgono solo segnali nuovi");
+   BmxEngineDropBefore(g_eng,g_pause.sigFrom,g_periodSec);
+   V3PauseSave();
+   if(g_risk.tripDay==g_pause.d0 && g_risk.resumeD0!=g_pause.d0)
+     {
+      g_risk.resumeD0=g_pause.d0; g_risk.resumeDay=today; g_risk.resumeUtc=nu;
+      V3RiskSave();
+     }
+   g_resumeLastWhy="";
+   g_pv.phase=BMX_PZ_RESUMED;
+   g_pauseLastMsg="";
+   Log("RIPRESA_LOCALE","RIPRESA LOCALE dopo lo stop del "+V3YmdStr(g_pause.d0)+" (scatto #"+IntegerToString(g_pause.tripId)+
+       "): giornata saltata "+V3YmdStr(g_pause.d1)+" conclusa, mercato aperto, controlli superati. Si attende un segnale NUOVO "+
+       "su M15 chiuse dopo "+FmtSrvRome(g_pause.sigFrom)+" (conferme e attese precedenti invalidate)");
+   SaveState();
+  }
+

@@ -1,0 +1,21 @@
+/home/user/free-LLM-api/baricentro_v302/tests/build/full_302.cpp: In function 'bool TradeTechReady(string, bool, string&)':
+/home/user/free-LLM-api/baricentro_v302/tests/build/full_302.cpp:3976:37: warning: unused parameter 'forClose' [-Wunused-parameter]
+ 3976 | bool TradeTechReady(string sym,bool forClose,string &why)
+      |                                ~~~~~^~~~~~~~
+/home/user/free-LLM-api/baricentro_v302/tests/build/full_302.cpp: In function 'int OnInit()':
+/home/user/free-LLM-api/baricentro_v302/tests/build/full_302.cpp:6985:80: warning: conversion from 'long int' to 'double' may change value [-Wconversion]
+ 6985 |          Log(S("FUSO"),S("ATTENZIONE: offset live server-UTC ")+DoubleToString(live/3600.0,2)+S("h diverso dal profilo ")+
+      |                                                                                ^~~~
+/home/user/free-LLM-api/baricentro_v302/tests/build/full_302.cpp:6986:29: warning: conversion from 'long int' to 'double' may change value [-Wconversion]
+ 6986 |              DoubleToString(rule/3600.0,2)+S("h: verificare profilo/eccezioni (si usa il profilo configurato)"));
+      |                             ^~~~
+/home/user/free-LLM-api/baricentro_v302/tests/build/full_302.cpp:6987:90: warning: conversion from 'long int' to 'double' may change value [-Wconversion]
+ 6987 |       else Log(S("FUSO"),S("offset server-UTC coerente con il profilo: ")+DoubleToString(rule/3600.0,2)+S("h"));
+      |                                                                                          ^~~~
+/home/user/free-LLM-api/baricentro_v302/tests/build/full_302.cpp: In function 'void OnTradeTransaction(const MqlTradeTransaction&, const MqlTradeRequest&, const MqlTradeResult&)':
+/home/user/free-LLM-api/baricentro_v302/tests/build/full_302.cpp:7022:81: warning: unused parameter 'request' [-Wunused-parameter]
+ 7022 | void OnTradeTransaction(const MqlTradeTransaction &trans,const MqlTradeRequest &request,const MqlTradeResult &result)
+      |                                                          ~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~
+/home/user/free-LLM-api/baricentro_v302/tests/build/full_302.cpp:7022:111: warning: unused parameter 'result' [-Wunused-parameter]
+ 7022 | void OnTradeTransaction(const MqlTradeTransaction &trans,const MqlTradeRequest &request,const MqlTradeResult &result)
+      |                                                                                         ~~~~~~~~~~~~~~~~~~~~~~^~~~~~

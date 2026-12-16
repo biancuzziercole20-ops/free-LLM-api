@@ -1,0 +1,30 @@
+== 0. ambiente
+g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+python3 3.13.18
+MetaEditor NON disponibile: compilazione MQL5 reale NON eseguita (verifica con g++ e stub severi)
+== 1. sorgenti
+3.01 sha256 f7f496606597f360cf32a23372fee9a4e399253506a38e52daac0be20a977c41
+3.02 sha256 f7866fef52a0133b124953ee4e6b82015fdd672492c26f600c3cf8f631146e56
+OK   3.02 rigenerata dalla 3.01 con strumenti/genera_302: identica al file consegnato
+== 2. lint MQL5 (regole che g++ non vede)
+segnalazioni 3.01=16 3.02=15 (bloccanti L1-L8 nella 3.02: 0)
+== 3. compilazione C++ del sorgente completo contro stub severi dell'API MQL5
+301: rc=0 errori=0 warning=6
+302: rc=0 errori=0 warning=6
+OK   warning della 3.02 = warning gia' presenti nella 3.01
+OK   stub severi: string + numero rifiutato come in MQL5
+== 4. test deterministici del core 3.02 (funzioni reali estratte dal sorgente)
+core 3.02: 139 OK, 0 falliti (rc=0)
+== 5. scenari d'integrazione: EA completo (3.02 e 3.01 reale) nel runtime MT5 simulato
+scenari: controlli OK=291 FALLITI=0
+== 6. confronto 3.01 / 3.02 senza scatti dello stop
+CONFRONTO | C.01 | sequenze di richieste identiche (248 vs 248) | 0 | 0 | OK
+CONFRONTO | C.02 | nessuno scatto nel periodo (confronto valido) | 0/0 | 0/0 | OK
+CONFRONTO | C.03 | nessuna apertura in [08:00, 15:30) Roma | 0/0 | 0/0 | OK
+CONFRONTO | C.04 | procedura del venerdi' invariata | 3 | 3 | OK
+CONFRONTO | C.05 | il periodo contiene aperture | >0 | 124 | OK
+confronto: 5 OK, 0 falliti
+tabella: tests/risultati/risultati_scenari_302.md; core: tests/risultati/risultati_core_302.md
+== 7. controprova: 3.02 senza edit_layer3.py (attribuzione ambigua non ricalcolata)
+OK   senza la correzione S12 fallisce: 3 controlli (vedi risultati/controprova_S12.txt)
+== ESITO: TUTTE LE VERIFICHE DISPONIBILI SUPERATE (MetaEditor non eseguito)

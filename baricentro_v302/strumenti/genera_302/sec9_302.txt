@@ -1,0 +1,99 @@
+struct BV3_DecisionInput
+  {
+   // identità e contesto
+   int      variant;
+   bool     isTester;
+   long     accountLogin;
+   string   accountCurrency;
+   datetime romeNow;
+   // dati conto MT5 (intero conto)
+   bool     accountDataOk;         // quotazioni/equity aggiornate
+   double   equity;
+   double   balance;
+   // stop interno
+   double   internalPct;
+   double   dayStartBalance;
+   double   netFlows;
+   bool     flowsUnreconciled;     // rettifiche del broker non riconciliabili
+   // FTMO
+   bool     ftmoFirstDay;
+   double   ftmoMidnightBalance;
+   // blocchi persistenti
+   bool     internalTripped;       // stop interno scattato OGGI (giorno di Roma corrente)
+   bool     pauseActive;           // pausa dopo lo stop: D0, giornata saltata o attesa dei controlli di ripresa
+   string   pauseCause;            // stato e motivo leggibili della pausa
+   string   pauseReeval;           // quando si rivaluta
+   bool     liquidationPending;
+   bool     ftmoBlocked;           // blocco permanente del conto (non decade per calendario)
+   string   ftmoBlockedWhy;
+   bool     equityPathUnknown;
+   bool     persistFailed;         // stato di rischio non salvato: nessun via libera
+   string   persistWhy;
+   bool     ignoreSession;         // solo per la verifica di ripresa: la finestra no_lond non riguarda la ricerca di segnali
+   // esposizione dell'intero conto
+   bool     exposureWithoutSL;
+   bool     costUnknown;
+   double   openAddLoss;           // perdita aggiuntiva posizioni aperte fino agli SL (esclusa quella da invertire)
+   double   pendingLoss;           // ordini pendenti / in volo
+   // segnale
+   int      side;                  // BV3_NONE se nessun setup valido Baricentro+Alligator
+   double   lot;
+   bool     isReversal;
+   double   newLegLoss;            // dal prezzo eseguibile allo SL effettivo, costi inclusi
+   double   closeLegCost;          // costi di chiusura della gamba invertita (commissione residua ecc.)
+   double   slippageMargin;
+   double   reserve;               // riserva configurata in valuta
+   // gate Londra (variante principale)
+   bool     quotaCanSend;
+   string   quotaWhy;
+   string   quotaText;
+   bool     erEnabled;
+   bool     erReady;
+   bool     erLateral;
+   bool     erConfirmAfterUnlock;  // conferma Alligator dalla barra di sblocco in poi
+   bool     wtRequired;
+   BV3_WtCheck wt;
+   // limite 1.03 (tre aperture fuori fascia) e altri gate della base
+   bool     baseGateOk;
+   string   baseGateWhy;
+   // vicinanza alla mezzanotte CE(S)T con posizione che può restare aperta
+   bool     nearRollover;
+   // obiettivi (non bloccanti)
+   int      tradingDays;
+   double   realizedResult;        // balance - capitale iniziale (posizioni chiuse)
+   bool     phaseCompletedFlat;    // fase completata e conto flat
+  };
+
+struct BV3_Decision
+  {
+   int    verdict;
+   string cause;
+   string reevaluate;
+   int    profile;
+   double thrInternal, thrDaily, thrTotal, thrMax;
+   double mInternal, mDaily, mTotal;
+   double totalRisk;
+   double projected;
+   double budget;          // rischio spendibile ora (0 se bloccato)
+   bool   monetaryChecked;
+   string finalLine;
+  };
+
+void BV3_DecisionInputDefaults(BV3_DecisionInput &d)
+  {
+   d.variant = BV3_VARIANT_MAIN; d.isTester = false; d.accountLogin = 0; d.accountCurrency = "USD"; d.romeNow = 0;
+   d.accountDataOk = true; d.equity = 0; d.balance = 0;
+   d.internalPct = 4.0; d.dayStartBalance = 0; d.netFlows = 0; d.flowsUnreconciled = false;
+   d.ftmoFirstDay = false; d.ftmoMidnightBalance = 0;
+   d.internalTripped = false; d.pauseActive = false; d.pauseCause = ""; d.pauseReeval = "";
+   d.liquidationPending = false; d.ftmoBlocked = false; d.ftmoBlockedWhy = ""; d.equityPathUnknown = false;
+   d.persistFailed = false; d.persistWhy = ""; d.ignoreSession = false;
+   d.exposureWithoutSL = false; d.costUnknown = false; d.openAddLoss = 0; d.pendingLoss = 0;
+   d.side = BV3_NONE; d.lot = 0; d.isReversal = false; d.newLegLoss = 0; d.closeLegCost = 0; d.slippageMargin = 0; d.reserve = 0;
+   d.quotaCanSend = true; d.quotaWhy = ""; d.quotaText = "0/2";
+   d.erEnabled = true; d.erReady = true; d.erLateral = false; d.erConfirmAfterUnlock = true;
+   d.wtRequired = true;
+   BV3_WtDecide(BV3_NONE, DIREZIONE, false, 0, 0, 0, 0, d.wt);
+   d.baseGateOk = true; d.baseGateWhy = "";
+   d.nearRollover = false; d.tradingDays = 0; d.realizedResult = 0; d.phaseCompletedFlat = false;
+  }
